@@ -62,7 +62,15 @@ class SelfBalancingGymEnv(gym.Env):
         self.b_nom = p.get('b', 0.050)
         self.Km = p.get('Km', 0.28)
         self.V_bat_nom = p.get('V_bat', 7.4)
-        self.deadband = p.get('deadband', 80.0)           # Vùng chết động cơ vật lý: 80 PWM
+        self.deadband = p.get('deadband', 80.0)           # Vùng chết bù trong firmware (motor.c)
+        phys_db = float(p.get('physical_deadband', self.deadband))
+        self.static_db_left = float(p.get('static_deadband_left', phys_db))
+        self.static_db_right = float(p.get('static_deadband_right', phys_db))
+        self.kinetic_db_left = float(p.get('kinetic_deadband_left', phys_db))
+        self.kinetic_db_right = float(p.get('kinetic_deadband_right', phys_db))
+        self.stiction_vel_mps = float(p.get('stiction_vel_mps', 0.008))
+        self.left_motor_gain = float(p.get('left_motor_gain', 1.0))
+        self.right_motor_gain = float(p.get('right_motor_gain', 1.0))
         self.Ts = p.get('Ts', 0.005)                      # Chu kỳ 200 Hz (5 ms)
         self.max_pwm = p.get('max_pwm', 999.0)
         self.ppo_boost = p.get('ppo_boost', 1.30)         # Hệ số khuếch đại PPO đồng bộ board_config.h
@@ -252,16 +260,21 @@ class SelfBalancingGymEnv(gym.Env):
 
         return self._get_obs(), {}
 
-    def _apply_deadband_and_motor(self, firmware_pwm):
-        """Mô hình phản ứng vật lý của động cơ với vùng chết tĩnh thực tế"""
+    def _wheel_effective(self, firmware_pwm, db_static, db_kinetic):
+        """Tính xung hiệu dụng của một bánh theo vùng chết tĩnh (lúc đứng yên) và vùng chết lăn."""
         firm_mag = abs(firmware_pwm)
-        if firm_mag < self.deadband:
+        db = db_static if abs(float(self.state[3])) < self.stiction_vel_mps else db_kinetic
+        if firm_mag < db:
             return 0.0
-        effective = math.copysign(
-            (firm_mag - self.deadband) * (self.max_pwm / (self.max_pwm - self.deadband)),
-            firmware_pwm
-        )
+        denom = max(1.0, self.max_pwm - db)
+        effective = math.copysign((firm_mag - db) * (self.max_pwm / denom), firmware_pwm)
         return float(np.clip(effective, -self.max_pwm, self.max_pwm))
+
+    def _apply_deadband_and_motor(self, firmware_pwm):
+        """Mô hình phản ứng vật lý của động cơ với vùng chết tĩnh/động và độ lệch hai bánh."""
+        eff_l = self._wheel_effective(firmware_pwm, self.static_db_left, self.kinetic_db_left) * self.left_motor_gain
+        eff_r = self._wheel_effective(firmware_pwm, self.static_db_right, self.kinetic_db_right) * self.right_motor_gain
+        return float(np.clip(0.5 * (eff_l + eff_r), -self.max_pwm, self.max_pwm))
 
     def _dynamics(self, s, effective_pwm, disturbance=0.0):
         theta, dtheta, x, v = s

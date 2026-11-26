@@ -16,26 +16,34 @@ class PolicyEvaluator:
         if config is None:
             config = {}
         self.config = config
+        eval_cfg = config.get('evaluation', {})
+        phys_cfg = config.get('robot_physics', {})
         self.test_angles = [-5.0, -3.0, -1.0, 1.0, 3.0, 5.0]
         self.test_kicks = [0.0, 1.0, -1.0, 2.0, -2.0]
-        self.test_vbats = [7.2, 7.4, 8.4]
+        self.test_vbats = [float(v) for v in eval_cfg.get('test_vbats', [7.2, 7.4, 8.4])]
+        self.nominal_vbat = float(eval_cfg.get(
+            'nominal_vbat',
+            phys_cfg.get('V_bat', self.test_vbats[1] if len(self.test_vbats) >= 2 else self.test_vbats[0])
+        ))
+        v_min = self.test_vbats[0]
+        v_max = self.test_vbats[-1]
         self.duration = 10.0
         self.hold_window_s = 2.0
         self.hold_angle_deg = 0.50
         self.hold_pos_m = 0.020
         # 2 ca bắt đầu từ 0° với xung ±1.5 N để đối chiếu trực tiếp với đồ thị thực nghiệm
         self.zero_deg_kick_scenarios = [
-            (0.0, +1.5, 7.4, 10.0),
-            (0.0, -1.5, 7.4, 10.0),
+            (0.0, +1.5, self.nominal_vbat, 10.0),
+            (0.0, -1.5, self.nominal_vbat, 10.0),
         ]
         # Các ca kiểm tra dài 20-30s để phát hiện trôi vị trí chậm
         self.long_scenarios = [
-            (-5.0, 0.0, 7.4, 25.0),
-            (+5.0, 0.0, 7.4, 25.0),
-            (-3.0, -1.0, 7.4, 20.0),
-            (+3.0, +1.0, 7.4, 20.0),
-            (-1.0, 0.0, 7.2, 30.0),
-            (+1.0, 0.0, 8.4, 30.0),
+            (-5.0, 0.0, self.nominal_vbat, 25.0),
+            (+5.0, 0.0, self.nominal_vbat, 25.0),
+            (-3.0, -1.0, self.nominal_vbat, 20.0),
+            (+3.0, +1.0, self.nominal_vbat, 20.0),
+            (-1.0, 0.0, v_min, 30.0),
+            (+1.0, 0.0, v_max, 30.0),
         ]
 
     def compute_hold_metrics(self, t_hist, theta_hist, x_hist, fallen, duration):
@@ -225,7 +233,7 @@ class PolicyEvaluator:
         if quick_eval:
             angles = [-5.0, -3.0, -1.0, 1.0, 3.0, 5.0]
             kicks = [0.0, 1.5, -1.5]
-            vbats = [7.4]
+            vbats = [self.nominal_vbat]
             duration = 6.0
         else:
             angles = self.test_angles
@@ -434,13 +442,13 @@ class PolicyEvaluator:
                     f"{g_settle} |"
                 )
 
-        lines.append("\n#### Các kịch bản 10s tại điện áp danh định 7.4V (gồm 2 ca 0° ±1.5 N)")
+        lines.append(f"\n#### Các kịch bản 10s tại điện áp danh định {self.nominal_vbat:.1f}V (gồm 2 ca 0° ±1.5 N)")
         lines.append("| Góc đầu | Nhiễu (N) | Pin | Sống sót | Max Theta | Max X | Final X | Giữ VT (2s cuối) | Settling | RMS PWM |")
         lines.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
 
         sample_results = [
             res for res in r['detailed_results']
-            if (not res.get('is_long', False)) and res['vbat'] == 7.4
+            if (not res.get('is_long', False)) and abs(res['vbat'] - self.nominal_vbat) < 1e-6
         ]
         for res in sample_results:
             status = f"{res['survive_time']:.1f}s" if not res['fallen'] else f"NGÃ ({res['survive_time']:.2f}s)"
@@ -521,7 +529,7 @@ class PolicyEvaluator:
         offset_runs = []
         for x0_cm in offsets_cm:
             res = self.evaluate_single_run(
-                policy, 0.0, 0.0, 7.4, duration=self.duration, eval_seed=offset_seed, init_x_m=x0_cm / 100.0
+                policy, 0.0, 0.0, self.nominal_vbat, duration=self.duration, eval_seed=offset_seed, init_x_m=x0_cm / 100.0
             )
             offset_runs.append(res)
 
@@ -551,11 +559,13 @@ class PolicyEvaluator:
         }
         return summary
 
-    def evaluate_push_seeds(self, policy, seeds=range(7000, 7010), kicks=(1.5, -1.5), vbat=7.4, duration=10.0):
+    def evaluate_push_seeds(self, policy, seeds=range(7000, 7010), kicks=(1.5, -1.5), vbat=None, duration=10.0):
         """
-        Chấm bộ ca cú đẩy ±1.5 N @ 0°, 7.4V, 10s trên dải seed cố định (mặc định 10 seed × 2 chiều = 20 ca).
+        Chấm bộ ca cú đẩy ±1.5 N @ 0°, điện áp danh định, 10s trên dải seed cố định (mặc định 10 seed × 2 chiều = 20 ca).
         Ưu tiên theo số ca đạt giữ vị trí và max |x| trong 2 giây cuối.
         """
+        if vbat is None:
+            vbat = self.nominal_vbat
         results = []
         by_kick = {}
         for k in kicks:
