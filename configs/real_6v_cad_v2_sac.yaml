@@ -1,7 +1,7 @@
 # ==============================================================================
-# CONFIGURATION v2.2 (SAC ANTI-CHATTER): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80)
+# CONFIGURATION v2.3 (SAC ANTI-CHATTER): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80)
 # Đồng bộ 100% vật lý, DR, baseline PID và bộ đánh giá 98 ca với real_6v_cad_v2.yaml,
-# cân bằng phạt action smoothness/jerk & giữ vị trí chặt (obs_scale[2]=0.25, w_pos=10.0).
+# dùng obs_scale[2]=0.20, w_pos=4.0, zero_offset/slope=±0.35°, buffer_size=100000 & phạt mượt 3.5/2.5/1.5.
 # ==============================================================================
 
 system:
@@ -46,7 +46,7 @@ robot_physics:
 
 gym_env:
   obs_mode: "6d"
-  obs_scale: [0.35, 5.0, 0.25, 0.40, 1.0, 1.0]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 1.0, 1.0]
   action_mode: "continuous"
   max_episode_steps: 1600
   fall_angle_deg: 15.0
@@ -62,8 +62,8 @@ domain_randomization:
   mass_range: [0.32, 0.39]
   com_height_range: [0.030, 0.036]
   inertia_scale_range: [0.85, 1.15]
-  slope_range_deg: [-1.0, 1.0]
-  zero_offset_range_deg: [-1.5, 1.5]
+  slope_range_deg: [-0.35, 0.35]
+  zero_offset_range_deg: [-0.35, 0.35]
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
   latency_steps_range: [1, 5]
@@ -82,12 +82,12 @@ reward_weights:
   sigma_pos_m: 0.035
   w_theta: 28.0
   w_dtheta: 1.60
-  w_pos: 10.0
+  w_pos: 4.0
   w_vel: 2.00
-  w_action: 0.030
-  w_action_diff: 4.50           # Cân bằng triệt rung 8–10 Hz mà không bó cứng quá mức
-  w_action_jerk: 3.00
-  w_pwm_diff: 2.00
+  w_action: 0.025
+  w_action_diff: 3.50           # Cân bằng triệt rung 8–10 Hz mà không bó cứng quá mức
+  w_action_jerk: 2.50
+  w_pwm_diff: 1.50
   fall_penalty: 100.0
 
 rl_training:
@@ -100,7 +100,7 @@ rl_training:
   total_timesteps: 300000
   learning_rate: 0.0003
   gamma: 0.99
-  buffer_size: 250000
+  buffer_size: 100000
   learning_starts: 4000
   batch_size: 256
   tau: 0.005
@@ -134,8 +134,8 @@ curriculum:
         kick_prob: 0.35
         kick_force_range: [0.20, 0.55]
       domain_randomization:
-        slope_range_deg: [-0.5, 0.5]
-        zero_offset_range_deg: [-0.8, 0.8]
+        slope_range_deg: [-0.20, 0.20]
+        zero_offset_range_deg: [-0.20, 0.20]
         latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
     timesteps: 110000

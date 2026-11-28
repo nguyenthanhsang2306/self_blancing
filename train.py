@@ -248,7 +248,7 @@ def _build_sb3_model(
                 verbose=1,
             )
         else:
-            a2c_n_steps = int(rl_cfg.get('a2c_n_steps', 16))
+            a2c_n_steps = int(rl_cfg.get('a2c_n_steps', 64))
             a2c_lr = float(learning_rate)
             return A2C(
                 policy_cls,
@@ -256,6 +256,11 @@ def _build_sb3_model(
                 learning_rate=a2c_lr,
                 gamma=gamma,
                 n_steps=a2c_n_steps,
+                gae_lambda=float(rl_cfg.get('a2c_gae_lambda', 0.95)),
+                vf_coef=float(rl_cfg.get('a2c_vf_coef', 0.5)),
+                max_grad_norm=float(rl_cfg.get('a2c_max_grad_norm', 0.5)),
+                normalize_advantage=bool(rl_cfg.get('a2c_normalize_advantage', True)),
+                use_rms_prop=bool(rl_cfg.get('a2c_use_rms_prop', True)),
                 ent_coef=float(rl_cfg.get('a2c_ent_coef', rl_cfg.get('ent_coef', 0.001))),
                 policy_kwargs=policy_kwargs,
                 tensorboard_log=tb_log_dir,
@@ -339,7 +344,7 @@ def train():
     parser.add_argument("--near-vel-max", type=float, default=None, help="Override reward_weights.near_origin_vel_max")
     parser.add_argument("--recenter-prob", type=float, default=None, help="Override gym_env.recenter_init_prob")
     parser.add_argument("--tag", type=str, default=None, help="Suffix tag for outputs")
-    parser.add_argument("--top-k", type=int, default=3, help="Top quick-eval checkpoints to keep for Stage-2")
+    parser.add_argument("--top-k", type=int, default=5, help="Top quick-eval checkpoints to keep for Stage-2")
     parser.add_argument("--tb-log", type=str, default=None, help="Optional TensorBoard log directory")
     parser.add_argument("--export-onnx", action="store_true", help="Also export .onnx model for Netron / onnx2tf")
 
@@ -713,7 +718,7 @@ def train():
             'quick_summary': final_quick,
         })
 
-    top_full_n = min(len(candidates), 3 if step0_full is not None else 2)
+    top_full_n = min(len(candidates), 3)
     print("\n" + "=" * 78)
     print(f"   CHỌN CHECKPOINT 2 BƯỚC ({len(candidates)} ỨNG VIÊN -> 22 CA KHÔNG NHIỄU -> TOP {top_full_n} / 98 CA)")
     print("=" * 78)

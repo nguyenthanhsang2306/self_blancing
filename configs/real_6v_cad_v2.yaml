@@ -1,5 +1,5 @@
 # ==============================================================================
-# CONFIGURATION v2.2: REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80, 6.0V, ICM-20602)
+# CONFIGURATION v2.3: REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80, 6.0V, ICM-20602)
 # Calibrated from Khung_Frame.step & real logs (TONG_HOP_CONG_VIEC.md Sec 17.2, 17.5, 17.6):
 #   - M = 0.350 kg, l = 0.0329 m, J = 0.00070 kg*m^2, r = 0.022 m, 1400 CPR
 #   - Exact 2-wheel reaction torque (-F_motor * r) & smooth Stribeck stiction
@@ -51,7 +51,7 @@ robot_physics:
 
 gym_env:
   obs_mode: "6d"                # [theta, dtheta, x, v, prev_action, prev_action2]
-  obs_scale: [0.35, 5.0, 0.25, 0.40, 1.0, 1.0]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 1.0, 1.0]
   action_mode: "continuous"
   max_episode_steps: 1600       # 8.0 giây @ 200 Hz
   fall_angle_deg: 15.0
@@ -67,8 +67,8 @@ domain_randomization:
   mass_range: [0.32, 0.39]
   com_height_range: [0.030, 0.036]
   inertia_scale_range: [0.85, 1.15]
-  slope_range_deg: [-1.0, 1.0]
-  zero_offset_range_deg: [-1.5, 1.5]
+  slope_range_deg: [-0.35, 0.35] # Khớp độ lệch sàn thực tế, tránh xung đột với giữ vị trí |x| <= 2 cm ở mạng 6D không tích phân
+  zero_offset_range_deg: [-0.35, 0.35] # Khớp sai số hiệu chuẩn ZERO = 6.82° ± 0.02° thực tế; stress test vẫn kiểm tra ±1.0°
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
   latency_steps_range: [1, 5]   # Ngẫu nhiên hóa trễ 5–25 ms
@@ -87,7 +87,7 @@ reward_weights:
   sigma_pos_m: 0.035
   w_theta: 28.0
   w_dtheta: 1.60                # Cho phép Kd_eff ~ 6-9 PWM/(°/s) để đỡ cú đẩy mạnh hơn nhưng vẫn < 12
-  w_pos: 10.0
+  w_pos: 4.0
   w_vel: 2.00
   w_action: 0.015
   w_action_diff: 2.00
@@ -107,8 +107,11 @@ rl_training:
   gamma: 0.99
   batch_size: 128
   n_steps: 512
-  a2c_n_steps: 32               # Tránh A2C dùng nhầm n_steps=512 của PPO
-  a2c_learning_rate: 0.0003
+  a2c_n_steps: 64               # Tránh A2C dùng nhầm n_steps=512 của PPO & ổn định RMSprop
+  a2c_learning_rate: 0.00015
+  a2c_ent_coef: 0.0001
+  a2c_gae_lambda: 0.95
+  a2c_normalize_advantage: true
   ent_coef: 0.0005
   eval_freq: 25000
 
@@ -136,8 +139,8 @@ curriculum:
         kick_prob: 0.35
         kick_force_range: [0.20, 0.55]
       domain_randomization:
-        slope_range_deg: [-0.5, 0.5]
-        zero_offset_range_deg: [-0.8, 0.8]
+        slope_range_deg: [-0.20, 0.20]
+        zero_offset_range_deg: [-0.20, 0.20]
         latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
     timesteps: 300000
