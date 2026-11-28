@@ -489,7 +489,7 @@ def verify():
         errs.append(verify_policy_parity(sym_policy, "legacy_9d_2pass_odd_sym"))
 
         # 2. Kiến trúc v2 6D [32, 32] Bias-Free Single-Pass + Fast Padé Tanh + Scaling (PPO Clip & SAC Tanh)
-        v2_inv_scale = np.array([1.0 / 0.35, 1.0 / 5.0, 1.0 / 0.50, 1.0 / 0.40, 1.0, 1.0], dtype=np.float32)
+        v2_inv_scale = np.array([1.0 / 0.35, 1.0 / 5.0, 1.0 / 0.25, 1.0 / 0.40, 1.0, 1.0], dtype=np.float32)
         v2_ppo = NumpyMLPPolicy(
             input_dim=6, hidden_dims=(32, 32), output_dim=1,
             odd_symmetric=False, bias_free=True, output_activation="clip",

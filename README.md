@@ -18,7 +18,6 @@ Hệ thống mô phỏng Sim-to-Real, huấn luyện Học tăng cường (Stabl
 * **Observation Space 6D (`obs_mode: "6d"`):** $[\theta_t, \dot{\theta}_t, x_t, v_t, a_{t-1}, a_{t-2}]$ chuẩn hóa theo `obs_scale = [0.35, 5.0, 0.25, 0.40, 1.0, 1.0]` (loại bỏ $\dot{\theta}_{t-1}$ để tránh khuếch đại vi phân 15 Hz, tăng độ nhạy vị trí $x$ kèm `w_pos = 10.0, sigma_pos_m = 0.035, r_hold_bonus = 0.25` để kéo gọn $|x| < 1\text{ cm}$ vượt cổng STM32).
 * **Mạng đối xứng lẻ nội tại 1 lượt (`bias_free: true`, `[32, 32]`):** Vì $\tanh(-z) = -\tanh(z)$, đặt `bias=False` ở Actor đảm bảo $f(0) = 0$ và $f(-x) = -f(x)$ chỉ với **1 lượt forward** kết hợp xấp xỉ **Padé bậc 7 (`fast_tanh`)**, giảm thời gian suy luận trên STM32L476RG từ `~1.87 ms` xuống **`~113–211 µs`**.
 * **Xếp hạng `smooth_ok` & Cân bằng thuật toán:** `PolicyEvaluator` ưu tiên policy đạt ngưỡng chống rung (`HF_PWM <= 100`, `Kd_eff <= 12.0`) lên trước khi chọn `ab_winner`; SAC dùng phạt mượt cân bằng (`4.5 / 3.0 / 2.0`, `target_entropy = auto`); A2C dùng `a2c_n_steps = 32` và `a2c_learning_rate = 3e-4`.
-* **Tương thích ngược:** Giữ nguyên hoàn toàn các cấu hình di sản (`configs/default.yaml`, `configs/real_6v.yaml`, `configs/real_6v_db130.yaml`) cho mạng `9D [64, 64]`.
 
 ## 3. Huấn luyện, Đánh giá & Kiểm chứng
 

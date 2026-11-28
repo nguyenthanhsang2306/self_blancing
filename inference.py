@@ -65,7 +65,7 @@ def _build_baseline_pid(config, env):
 
 def run_inference():
     parser = argparse.ArgumentParser(description="Test & Evaluate RL / PID Self-Balancing Robot Controller")
-    parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to config")
+    parser.add_argument("--config", type=str, default="configs/real_6v_cad_v2.yaml", help="Path to config")
     parser.add_argument("--weights", type=str, default=None, help="Custom weights .npz path")
     parser.add_argument("--baseline-pid", action="store_true", help="Evaluate STM32 Cascade PID baseline (115/0/5.5, PPID 10/1.0/24, D125 R80)")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare multiple .npz checkpoints (use 'PID' token to include baseline PID)")

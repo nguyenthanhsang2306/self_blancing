@@ -8,6 +8,8 @@ outputs/checkpoints/*.npy
 outputs/checkpoints/*.npz
 outputs/checkpoints/*.zip
 outputs/figures/*.png
+outputs/firmware_headers/demo_sample_*.h
+outputs/tensorboard/
 *.zip
 
 # Temp / Cache

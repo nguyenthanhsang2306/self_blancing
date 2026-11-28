@@ -326,7 +326,7 @@ def _build_sb3_model(
 
 def train():
     parser = argparse.ArgumentParser(description="Train RL Self-Balancing Robot via Stable-Baselines3 (PPO/SAC/TD3/A2C)")
-    parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to YAML config")
+    parser.add_argument("--config", type=str, default="configs/real_6v_cad_v2.yaml", help="Path to YAML config")
     parser.add_argument("--algo", type=str, default=None, choices=["ppo", "sac", "td3", "a2c"], help="Override rl_training.algorithm")
     parser.add_argument("--timesteps", type=int, default=None, help="Override training timesteps")
     parser.add_argument("--learning-rate", type=float, default=None, help="Override rl_training.learning_rate")
