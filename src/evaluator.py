@@ -299,7 +299,15 @@ class PolicyEvaluator:
             except Exception:
                 linearized_gains = None
 
+        smooth_ok = True
+        if self.max_hf_pwm_rms is not None and overall['mean_hf_pwm_rms'] > self.max_hf_pwm_rms:
+            smooth_ok = False
+        if self.max_kd_dps is not None and linearized_gains is not None:
+            if abs(float(linearized_gains.get('kd_effective_dps', 0.0))) > self.max_kd_dps:
+                smooth_ok = False
+
         ranking_key = (
+            1 if smooth_ok else 0,
             -overall['fall_count'],
             overall['hold_count'],
             -round(overall['mean_final_x_m'], 6),
@@ -310,6 +318,7 @@ class PolicyEvaluator:
 
         return {
             **overall,
+            'smooth_ok': smooth_ok,
             'group_summaries': group_summaries,
             'linearized_gains': linearized_gains,
             'ranking_key': ranking_key,

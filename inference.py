@@ -44,20 +44,22 @@ def _load_policy(ckpt_path, env, net_arch, allow_random=False, force_symmetric=F
 def _build_baseline_pid(config, env):
     pid_cfg = config.get('baseline_pid', {})
     return CascadePIDBaselinePolicy(
-        kp_angle=float(pid_cfg.get('kp_angle', 100.0)),
+        kp_angle=float(pid_cfg.get('kp_angle', 115.0)),
         ki_angle=float(pid_cfg.get('ki_angle', 0.0)),
-        kd_angle=float(pid_cfg.get('kd_angle', 8.0)),
-        kp_pos=float(pid_cfg.get('kp_pos', 8.5)),
-        ki_pos=float(pid_cfg.get('ki_pos', 0.6)),
-        kd_pos=float(pid_cfg.get('kd_pos', 11.5)),
+        kd_angle=float(pid_cfg.get('kd_angle', 5.5)),
+        kp_pos=float(pid_cfg.get('kp_pos', 10.0)),
+        ki_pos=float(pid_cfg.get('ki_pos', 1.0)),
+        kd_pos=float(pid_cfg.get('kd_pos', 24.0)),
         tref_limit_deg=float(pid_cfg.get('tref_limit_deg', 8.0)),
-        pos_int_limit_deg=float(pid_cfg.get('pos_int_limit_deg', 2.5)),
-        tref_lpf_alpha=float(pid_cfg.get('tref_lpf_alpha', 0.25)),
+        pos_int_limit_deg=float(pid_cfg.get('pos_int_limit_deg', 3.2)),
+        tref_lpf_alpha=float(pid_cfg.get('tref_lpf_alpha', 0.35)),
         pos_loop_divider=env.pos_loop_divider,
         ts=env.Ts,
         max_pwm=env.max_pwm,
         ppo_boost=env.ppo_boost,
         obs_inv_scale=env.obs_inv_scale,
+        use_com_state=bool(pid_cfg.get('use_com_state', False)),
+        com_height_m=float(pid_cfg.get('com_height_m', env.l_nom)),
     )
 
 
@@ -65,7 +67,7 @@ def run_inference():
     parser = argparse.ArgumentParser(description="Test & Evaluate RL / PID Self-Balancing Robot Controller")
     parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to config")
     parser.add_argument("--weights", type=str, default=None, help="Custom weights .npz path")
-    parser.add_argument("--baseline-pid", action="store_true", help="Evaluate STM32 Cascade PID baseline (100/0/8.0, PPID 8.5/0.6/11.5)")
+    parser.add_argument("--baseline-pid", action="store_true", help="Evaluate STM32 Cascade PID baseline (115/0/5.5, PPID 10/1.0/24, D125 R80)")
     parser.add_argument("--compare", nargs="+", default=None, help="Compare multiple .npz checkpoints (use 'PID' token to include baseline PID)")
     parser.add_argument("--export-winner", action="store_true", help="Save A/B winner to ab_winner_policy.npz; update STM32 header only if deploy gate passes")
     parser.add_argument("--export-onnx", type=str, default=None, help="Optional .onnx path to export loaded policy for Netron")
@@ -164,26 +166,42 @@ def run_inference():
             rf.write("\n\n".join(md_sections) + "\n")
         print(f"[Report] Đã lưu đầy đủ bảng điểm sang: {report_out}")
 
-        if args.export_winner and isinstance(best_pol, NumpyMLPPolicy):
-            ckpt_dir = config['export']['checkpoint_dir']
-            hdr_dir = config['export']['header_output_dir']
-            hdr_name = config['export'].get('header_filename', 'rl_sb3_stm32.h')
-            stem, ext = os.path.splitext(hdr_name)
-
-            ab_winner_npz = os.path.join(ckpt_dir, "ab_winner_policy.npz")
-            ab_winner_hdr = os.path.join(hdr_dir, f"{stem}_ab_winner{ext}")
-            best_pol.save_weights(ab_winner_npz)
-            export_sb3_c_header(best_pol, ab_winner_hdr)
-
-            passed, reasons = evaluator.check_deploy_gate(best_summ, gate_mode=args.deploy_gate)
-            if passed or args.force_export_stm32:
-                best_pol.save_weights(os.path.join(ckpt_dir, "best_policy.npz"))
-                export_sb3_c_header(best_pol, os.path.join(hdr_dir, hdr_name))
-                stm32_inc = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Project_self", "Core", "Inc", hdr_name))
-                if os.path.isdir(os.path.dirname(stm32_inc)):
-                    export_sb3_c_header(best_pol, stm32_inc)
+        if args.export_winner:
+            rl_winner_item = next((item for item in compared if isinstance(item[2], NumpyMLPPolicy)), None)
+            if rl_winner_item is None:
+                print("[Notice] Không có chính sách RL (NumpyMLPPolicy) nào trong --compare để xuất ab_winner.")
             else:
-                print("[Gate Blocked] Bản thắng A/B chưa đạt cổng STM32:\n" + "\n".join(f"  {r}" for r in reasons))
+                rl_lbl, _, rl_pol, rl_summ = rl_winner_item
+                if rl_lbl != best_lbl:
+                    print(f"[Winner Export] `{best_lbl}` đứng đầu bảng tổng thể; xuất RL đứng đầu `{rl_lbl}` sang ab_winner.")
+                else:
+                    print(f"[Winner Export] Xuất chính sách RL #1 `{rl_lbl}` sang ab_winner.")
+
+                ckpt_dir = config['export']['checkpoint_dir']
+                hdr_dir = config['export']['header_output_dir']
+                hdr_name = config['export'].get('header_filename', 'rl_sb3_stm32.h')
+                stem, ext = os.path.splitext(hdr_name)
+                os.makedirs(ckpt_dir, exist_ok=True)
+                os.makedirs(hdr_dir, exist_ok=True)
+
+                ab_winner_npz = os.path.join(ckpt_dir, "ab_winner_policy.npz")
+                ab_winner_hdr = os.path.join(hdr_dir, f"{stem}_ab_winner{ext}")
+                rl_pol.save_weights(ab_winner_npz)
+                export_sb3_c_header(rl_pol, ab_winner_hdr)
+                if bool(args.export_onnx or config.get('export', {}).get('export_onnx', False)):
+                    onnx_dir = config.get('export', {}).get('onnx_output_dir', "outputs/onnx")
+                    os.makedirs(onnx_dir, exist_ok=True)
+                    export_onnx(rl_pol, os.path.join(onnx_dir, f"{stem}_ab_winner.onnx"))
+
+                passed, reasons = evaluator.check_deploy_gate(rl_summ, gate_mode=args.deploy_gate)
+                if passed or args.force_export_stm32:
+                    rl_pol.save_weights(os.path.join(ckpt_dir, "best_policy.npz"))
+                    export_sb3_c_header(rl_pol, os.path.join(hdr_dir, hdr_name))
+                    stm32_inc = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Project_self", "Core", "Inc", hdr_name))
+                    if os.path.isdir(os.path.dirname(stm32_inc)):
+                        export_sb3_c_header(rl_pol, stm32_inc)
+                else:
+                    print("[Gate Blocked] Bản RL thắng A/B chưa đạt cổng STM32:\n" + "\n".join(f"  {r}" for r in reasons))
         return
 
     if args.baseline_pid:

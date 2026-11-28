@@ -28,9 +28,10 @@ class SelfBalancingGymEnv(gym.Env):
       - Tích phân phi tuyến Runge-Kutta 2 (Midpoint) tại 200 Hz (Ts = 5 ms).
       - Hỗ trợ các không gian quan sát: "9d" (di sản), "4d", "6d" (chống nhiễu vi phân 15 Hz), "7d_vel".
       - Hỗ trợ chuẩn hóa đầu vào cố định `obs_scale` để đồng nhất PyTorch <-> NumPy <-> C.
-      - Mô phỏng đầy đủ đặc tính GA12-N20 @ 6.0V: vùng chết Stribeck bất đối xứng,
-        `deadband_ramp` cấu hình được (mặc định 15 cho di sản, 60 cho CAD v2),
-        back-EMF, trễ điện cơ motor bậc 1 (`motor_tau_s`), độ rơ hộp số (`gear_backlash_deg`),
+      - Mô phỏng đầy đủ đặc tính GA12-N20 @ 6.0V: vùng chết Stribeck bất đối xứng (step hoặc mượt),
+        `deadband_ramp` cấu hình được (mặc định 15 cho di sản, 80 cho phần cứng 09:29),
+        back-EMF, phản lực mô-men 2 bánh (`use_wheel_reaction_torque`), trễ điện cơ motor bậc 1 (`motor_tau_s`),
+        độ rơ hộp số (`gear_backlash_deg`), bù feedforward back-EMF (`emf_ff_pwm_per_mps`),
         lọc gyro (`gyro_lpf_alpha`) và trễ hành động ngẫu nhiên (`latency_steps_range`).
       - Hỗ trợ hàm thưởng `"legacy"` (giữ nguyên mốc cũ) và `"smooth"` (triệt tiêu dao động 15 Hz).
     """
@@ -75,6 +76,11 @@ class SelfBalancingGymEnv(gym.Env):
 
         self.back_emf_nom = float(p.get('back_emf_v_per_mps', 0.0))
         self.back_emf_v_per_mps = self.back_emf_nom
+        self.use_wheel_reaction_torque = bool(p.get('use_wheel_reaction_torque', False))
+        self.smooth_stribeck = bool(p.get('smooth_stribeck', False))
+        self.emf_ff_pwm_per_mps = float(p.get('emf_ff_pwm_per_mps', 0.0))
+        self.emf_ff_max_pwm = float(p.get('emf_ff_max_pwm', 580.0))
+        self.emf_ff_alpha = float(p.get('emf_ff_alpha', 0.18))
         self.motor_tau_nom = float(p.get('motor_tau_s', 0.0))
         self.motor_tau_s = self.motor_tau_nom
         self.gear_backlash_deg = float(p.get('gear_backlash_deg', 0.0))
@@ -209,6 +215,8 @@ class SelfBalancingGymEnv(gym.Env):
         self.enc_x = 0.0
         self.enc_x_prev = 0.0
         self.enc_v = 0.0
+        self.x_wheel_fast_prev = 0.0
+        self.v_wheel_fast = 0.0
         self.pos_counter = 0
 
         self.u_prev = 0.0
@@ -373,6 +381,8 @@ class SelfBalancingGymEnv(gym.Env):
         self.enc_x = round(init_x / self.tick_m) * self.tick_m
         self.enc_x_prev = self.enc_x
         self.enc_v = 0.0
+        self.x_wheel_fast_prev = self.enc_x
+        self.v_wheel_fast = 0.0
         self.pos_counter = 0
 
         self.u_prev = 0.0
@@ -404,7 +414,12 @@ class SelfBalancingGymEnv(gym.Env):
     def _wheel_effective(self, firmware_pwm, db_static, db_kinetic):
         """Tính xung hiệu dụng của một bánh theo vùng chết tĩnh (lúc đứng yên) và vùng chết lăn."""
         firm_mag = abs(firmware_pwm)
-        db = db_static if abs(float(self.state[3])) < self.stiction_vel_mps else db_kinetic
+        v_abs = abs(float(self.state[3]))
+        if self.smooth_stribeck:
+            v_ratio = v_abs / max(self.stiction_vel_mps, 1e-4)
+            db = db_kinetic + (db_static - db_kinetic) * math.exp(-(v_ratio * v_ratio))
+        else:
+            db = db_static if v_abs < self.stiction_vel_mps else db_kinetic
         if firm_mag < db:
             return 0.0
         denom = max(1.0, self.max_pwm - db)
@@ -445,7 +460,8 @@ class SelfBalancingGymEnv(gym.Env):
         theta, dtheta, x, v = s
 
         v_applied = self.V_bat * (effective_pwm / self.max_pwm)
-        v_net = v_applied - self.back_emf_v_per_mps * v
+        v_rel = (v - self.r * dtheta) if self.use_wheel_reaction_torque else v
+        v_net = v_applied - self.back_emf_v_per_mps * v_rel
         F_motor = self.Km * v_net
 
         cos_t = math.cos(theta)
@@ -460,7 +476,8 @@ class SelfBalancingGymEnv(gym.Env):
 
         f_coulomb = 0.02 * math.tanh(v * 20.0)
         F_net = F_motor + f_slope_gravity - self.b * v - f_coulomb + self.M * self.l * (dtheta**2) * sin_t
-        tau = g_slope_torque + disturbance * self.l * cos_t
+        reaction_torque = (-F_motor * self.r) if self.use_wheel_reaction_torque else 0.0
+        tau = g_slope_torque + reaction_torque + disturbance * self.l * cos_t
 
         a = ((self.J + self.M * (self.l**2)) * F_net - (self.M * self.l * cos_t) * tau) / den
         ddtheta = (self.M_tot * tau - (self.M * self.l * cos_t) * F_net) / den
@@ -498,6 +515,18 @@ class SelfBalancingGymEnv(gym.Env):
         else:
             db = (int(self.deadband) * mag) // self.deadband_ramp if mag < self.deadband_ramp else int(self.deadband)
             firmware_pwm = int(math.copysign(min(int(self.max_pwm), mag + db), pwm_int))
+
+        if self.emf_ff_pwm_per_mps > 0.0:
+            x_w_now = round(float(self.state[2]) / self.tick_m) * self.tick_m
+            raw_v_fast = (x_w_now - self.x_wheel_fast_prev) / self.Ts
+            self.x_wheel_fast_prev = x_w_now
+            self.v_wheel_fast += self.emf_ff_alpha * (raw_v_fast - self.v_wheel_fast)
+            ff_pwm = int(np.clip(
+                round(self.emf_ff_pwm_per_mps * self.v_wheel_fast),
+                -self.emf_ff_max_pwm,
+                self.emf_ff_max_pwm,
+            ))
+            firmware_pwm = int(np.clip(firmware_pwm + ff_pwm, -int(self.max_pwm), int(self.max_pwm)))
 
         self.latency_buffer.append(firmware_pwm)
         applied_firmware_pwm = self.latency_buffer.pop(0)

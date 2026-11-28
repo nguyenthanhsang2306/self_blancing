@@ -313,25 +313,37 @@ def export_onnx(policy, output_path):
                 return 0.5 * (self._raw(obs) - self._raw(-obs))
             return self._raw(obs)
 
+    import inspect
+
     actor = _OnnxActor().eval()
     dummy = torch.zeros(1, in_dim, dtype=torch.float32)
+    export_kwargs = dict(
+        export_params=True,
+        opset_version=13,
+        do_constant_folding=True,
+        input_names=["obs"],
+        output_names=["action"],
+        dynamic_axes={"obs": {0: "batch"}, "action": {0: "batch"}},
+    )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     try:
-        torch.onnx.export(
-            actor,
-            dummy,
-            output_path,
-            export_params=True,
-            opset_version=13,
-            do_constant_folding=True,
-            input_names=["obs"],
-            output_names=["action"],
-            dynamic_axes={"obs": {0: "batch"}, "action": {0: "batch"}},
-        )
+        torch.onnx.export(actor, dummy, output_path, **export_kwargs)
         print(f"[ONNX] Đã xuất mô hình Netron/onnx2tf sang: {output_path}")
         return True
-    except Exception as e:
-        print(f"[ONNX] Không thể xuất ONNX ({e}).")
-        return False
+    except Exception as e1:
+        print(f"[ONNX] Lần thử chính gặp lỗi ({e1}); thử xuất chế độ dự phòng...")
+        try:
+            fallback_kwargs = dict(input_names=["obs"], output_names=["action"])
+            if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+                fallback_kwargs["dynamo"] = False
+            torch.onnx.export(actor, dummy, output_path, **fallback_kwargs)
+            print(f"[ONNX] Đã xuất mô hình dự phòng sang: {output_path}")
+            return True
+        except Exception as e2:
+            print(f"[ONNX] Không thể xuất ONNX ({e2}).")
+            return False
 
 
 def plot_simulation_trajectory(

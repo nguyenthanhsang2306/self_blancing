@@ -248,13 +248,15 @@ def _build_sb3_model(
                 verbose=1,
             )
         else:
+            a2c_n_steps = int(rl_cfg.get('a2c_n_steps', 16))
+            a2c_lr = float(learning_rate)
             return A2C(
                 policy_cls,
                 train_env,
-                learning_rate=learning_rate,
+                learning_rate=a2c_lr,
                 gamma=gamma,
-                n_steps=int(rl_cfg.get('n_steps', 32)),
-                ent_coef=float(rl_cfg.get('ent_coef', 0.001)),
+                n_steps=a2c_n_steps,
+                ent_coef=float(rl_cfg.get('a2c_ent_coef', rl_cfg.get('ent_coef', 0.001))),
                 policy_kwargs=policy_kwargs,
                 tensorboard_log=tb_log_dir,
                 seed=seed,
@@ -272,6 +274,8 @@ def _build_sb3_model(
             activation_fn=torch_module.nn.Tanh,
             net_arch=dict(pi=net_arch, qf=[256, 256]),
         )
+        te_cfg = rl_cfg.get('target_entropy', 'auto')
+        target_entropy = float(te_cfg) if isinstance(te_cfg, (int, float)) else str(te_cfg)
         return SAC(
             policy_cls,
             train_env,
@@ -284,6 +288,7 @@ def _build_sb3_model(
             train_freq=int(rl_cfg.get('train_freq', 1)),
             gradient_steps=int(rl_cfg.get('gradient_steps', 1)),
             ent_coef=rl_cfg.get('ent_coef', 'auto'),
+            target_entropy=target_entropy,
             policy_kwargs=policy_kwargs,
             tensorboard_log=tb_log_dir,
             seed=seed,
@@ -393,7 +398,10 @@ def train():
     print("==============================================================================")
     print(f"      RL SELF-BALANCING ROBOT ({algo_name} | {obs_dim}D -> {net_arch[0]} -> {net_arch[1]} -> 1)      ")
     print(f"      Mode: bias_free={use_bias_free}, odd_sym={use_odd_sym}, fast_tanh={use_fast_tanh}       ")
-    print(f"      Physics: deadband={env.deadband:.0f}, ramp={env.deadband_ramp}, back_emf={env.back_emf_nom:.1f}")
+    print(
+        f"      Physics: deadband={env.deadband:.0f}, ramp={env.deadband_ramp}, "
+        f"back_emf={env.back_emf_nom:.1f}, 2wheel={env.use_wheel_reaction_torque}, smooth_db={env.smooth_stribeck}"
+    )
     print("==============================================================================")
 
     numpy_policy = NumpyMLPPolicy(
@@ -467,14 +475,19 @@ def train():
 
     if use_curriculum:
         stages = []
+        base_lr_cfg = max(1e-8, float(rl_cfg.get('learning_rate', learning_rate)))
+        a2c_lr_scale = 1.0
+        if algo_name == 'A2C' and args.learning_rate is None and 'a2c_learning_rate' in rl_cfg:
+            a2c_lr_scale = float(rl_cfg['a2c_learning_rate']) / base_lr_cfg
         for idx, st in enumerate(curriculum_cfg):
             st_cfg = deep_merge_dict(config, st.get('env_overrides', {}))
             st_steps = int(st.get('timesteps', total_timesteps // max(1, len(curriculum_cfg))))
-            st_lr = float(st.get('learning_rate', learning_rate))
+            st_lr = float(st.get('learning_rate', learning_rate)) * a2c_lr_scale
             st_name = str(st.get('name', f"stage_{idx + 1}"))
             stages.append((st_name, st_cfg, st_steps, st_lr))
     else:
-        stages = [("single", config, total_timesteps, learning_rate)]
+        single_lr = float(rl_cfg['a2c_learning_rate']) if (algo_name == 'A2C' and args.learning_rate is None and 'a2c_learning_rate' in rl_cfg) else learning_rate
+        stages = [("single", config, total_timesteps, single_lr)]
 
     # Xây dựng môi trường & model ở giai đoạn đầu
     first_name, first_cfg, first_steps, first_lr = stages[0]

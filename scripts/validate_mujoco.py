@@ -46,10 +46,18 @@ def main():
     env_cfg = config.get("gym_env", {})
     ts = float(p.get("Ts", 0.005))
     r = float(p.get("r", 0.022))
+    km = float(p.get("Km", 0.28))
+    v_bat = float(p.get("V_bat", 6.0))
+    back_emf = float(p.get("back_emf_v_per_mps", 18.0))
     max_pwm = float(p.get("max_pwm", 999.0))
     ppo_boost = float(p.get("ppo_boost", 1.0))
-    deadband = float(p.get("deadband", 110.0))
-    ramp = max(1, int(p.get("deadband_ramp", 60)))
+    deadband = float(p.get("deadband", 125.0))
+    ramp = max(1, int(p.get("deadband_ramp", 80)))
+    static_db_l = float(p.get("static_deadband_left", deadband))
+    static_db_r = float(p.get("static_deadband_right", deadband))
+    kinetic_db_l = float(p.get("kinetic_deadband_left", deadband))
+    kinetic_db_r = float(p.get("kinetic_deadband_right", deadband))
+    stiction_vel = float(p.get("stiction_vel_mps", 0.008))
     lpf_alpha = float(p.get("action_lpf_alpha", 0.60))
     left_gain = float(p.get("left_motor_gain", 0.91))
     right_gain = float(p.get("right_motor_gain", 1.09))
@@ -110,10 +118,17 @@ def main():
             db = (int(deadband) * mag) // ramp if mag < ramp else int(deadband)
             fw_pwm = math.copysign(min(max_pwm, mag + db), pwm_int)
 
-        # Chuyển PWM hiệu dụng sang mô-men trục bánh (~0.015 N*m max @ 6V)
-        tau_nom = 0.015 * (fw_pwm / max_pwm)
-        data.ctrl[0] = tau_nom * left_gain
-        data.ctrl[1] = tau_nom * right_gain
+        # Bù Stribeck + phương trình back-EMF GA12-N20 @ 6.0V sang mô-men mỗi bánh
+        v_ratio = abs(v) / max(stiction_vel, 1e-4)
+        exp_st = math.exp(-(v_ratio * v_ratio))
+        db_l = kinetic_db_l + (static_db_l - kinetic_db_l) * exp_st
+        db_r = kinetic_db_r + (static_db_r - kinetic_db_r) * exp_st
+        fw_mag = abs(fw_pwm)
+        eff_l = math.copysign((fw_mag - db_l) * (max_pwm / max(1.0, max_pwm - db_l)), fw_pwm) * left_gain if fw_mag >= db_l else 0.0
+        eff_r = math.copysign((fw_mag - db_r) * (max_pwm / max(1.0, max_pwm - db_r)), fw_pwm) * right_gain if fw_mag >= db_r else 0.0
+        v_rel = v - r * dtheta
+        data.ctrl[0] = 0.5 * km * (v_bat * (eff_l / max_pwm) - back_emf * v_rel) * r
+        data.ctrl[1] = 0.5 * km * (v_bat * (eff_r / max_pwm) - back_emf * v_rel) * r
 
         for _ in range(substeps):
             mujoco.mj_step(model, data)

@@ -1,11 +1,12 @@
 # ==============================================================================
-# CONFIGURATION v2: REAL HARDWARE CAD + ICM-20602 + GA12-N20 @ 6.0V (PPO)
-# Calibrated from Khung_Frame.step & STM32 logs (TONG_HOP_CONG_VIEC.md Sec 7, 11, 17):
+# CONFIGURATION v2.1: REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80, 6.0V, ICM-20602)
+# Calibrated from Khung_Frame.step & real logs (TONG_HOP_CONG_VIEC.md Sec 17.2, 17.5, 17.6):
 #   - M = 0.350 kg, l = 0.0329 m, J = 0.00070 kg*m^2, r = 0.022 m, 1400 CPR
-#   - GA12-N20 @ 6.0V: v_max ~ 0.325 m/s (back-EMF ~ 18.0 V/(m/s)), Stribeck L=160/R=140, K=90
-#   - Firmware sync: deadband = 110, deadband_ramp = 60, vel_filter_n = 16, gyro_lpf_alpha = 0.55
+#   - Exact 2-wheel reaction torque (-F_motor * r) & smooth Stribeck stiction
+#   - GA12-N20 @ 6.0V: PWM ~ 135*sgn(v) + 2600*v + 250*a (v_max ~ 0.327 m/s)
+#   - Firmware sync: deadband = 125, deadband_ramp = 80, vel_filter_n = 16, gyro_lpf_alpha = 0.55
+#   - Baseline 09:29 Cascade PID: PID 115/0/5.5, PPID 10/1.0/24 (CoM), Tref LPF = 0.35
 #   - Architecture: 6D [theta, dtheta, x, v, a_{t-1}, a_{t-2}] -> [32, 32] Bias-Free + Pade7 Tanh
-#   - Training: 3-stage Curriculum Learning + Smooth Anti-15Hz Reward
 # ==============================================================================
 
 system:
@@ -23,30 +24,33 @@ robot_physics:
   b: 0.050
   Km: 0.28
   V_bat: 6.0
-  back_emf_v_per_mps: 17.5      # V_max ~ 0.335 m/s dưới tải tại 6.0V
-  deadband: 110.0               # DEFAULT_DEADBAND đồng bộ firmware
-  deadband_ramp: 60             # MOTOR_DEADBAND_RAMP = 60 (bỏ hardcode 15)
-  static_deadband_left: 160.0
-  static_deadband_right: 140.0
-  kinetic_deadband_left: 90.0
-  kinetic_deadband_right: 90.0
+  use_wheel_reaction_torque: true
+  smooth_stribeck: true
+  back_emf_v_per_mps: 18.0      # v_max ~ 0.327 m/s dưới tải tại 6.0V (khớp PWM ≈ 135 sgn(v) + 2600 v)
+  deadband: 125.0               # DEFAULT_DEADBAND chốt thực nghiệm 09:29
+  deadband_ramp: 80             # MOTOR_DEADBAND_RAMP = 80 (độ dốc tuyến tính 2.5625x quanh 0)
+  static_deadband_left: 145.0
+  static_deadband_right: 135.0
+  kinetic_deadband_left: 105.0
+  kinetic_deadband_right: 95.0
   stiction_vel_mps: 0.008
   left_motor_gain: 0.91
   right_motor_gain: 1.09
   motor_tau_s: 0.012            # Trễ điện cơ motor bậc 1 (~12 ms)
   gear_backlash_deg: 2.0        # Độ rơ hộp số N20 ~2°
   action_lpf_alpha: 0.60
-  gyro_lpf_alpha: 0.55          # Đồng bộ GYRO_LPF_ALPHA trên ICM-20602
+  gyro_lpf_alpha: 0.55          # Đồng bộ GYRO_LPF_ALPHA = 0.55f trên ICM-20602
   ppo_boost: 1.00
   enc_cpr: 1400.0
   pos_loop_divider: 4
-  vel_filter_n: 16.0            # Đồng bộ VEL_FILTER_N = 16 trong Project_self_tuning
+  vel_filter_n: 16.0            # Đồng bộ VEL_FILTER_N = 16 trong Project_self_tuning / Project_Motion
   Ts: 0.005
   max_pwm: 999.0
   latency_steps: 2              # Trễ danh định 10 ms (2 chu kỳ)
+  emf_ff_pwm_per_mps: 0.0       # Giữ 0 cho cân bằng đứng yên; RL tự học qua quan sát v
 
 gym_env:
-  obs_mode: "6d"                # [theta, dtheta, x, v, prev_action, prev_action2] (bỏ dtheta_{t-1})
+  obs_mode: "6d"                # [theta, dtheta, x, v, prev_action, prev_action2]
   obs_scale: [0.35, 5.0, 0.50, 0.40, 1.0, 1.0]
   action_mode: "continuous"
   max_episode_steps: 1600       # 8.0 giây @ 200 Hz
@@ -55,8 +59,8 @@ gym_env:
   target_position: 0.0
   recenter_init_prob: 0.25
   init_theta_max_deg: 5.2
-  kick_prob: 0.40
-  kick_force_range: [0.20, 0.55]
+  kick_prob: 0.45
+  kick_force_range: [0.25, 0.75]
 
 domain_randomization:
   enabled: true
@@ -67,7 +71,7 @@ domain_randomization:
   zero_offset_range_deg: [-1.5, 1.5]
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
-  latency_steps_range: [1, 4]   # Ngẫu nhiên hóa trễ 5–20 ms
+  latency_steps_range: [1, 5]   # Ngẫu nhiên hóa trễ 5–25 ms
   motor_tau_range: [0.008, 0.020]
   back_emf_scale_range: [0.85, 1.15]
   deadband_phys_scale_range: [0.85, 1.15]
@@ -78,17 +82,17 @@ domain_randomization:
 reward_weights:
   reward_mode: "smooth"
   r_alive: 1.0
-  r_hold_bonus: 0.0
+  r_hold_bonus: 0.05
   sigma_theta_deg: 4.0
-  sigma_pos_m: 0.12
-  w_theta: 25.0
-  w_dtheta: 1.20                # Giảm để không ép Kd vọt quá cao
-  w_pos: 0.40
-  w_vel: 1.50
-  w_action: 0.020
-  w_action_diff: 2.50           # Phạt mạnh biến thiên hành động
-  w_action_jerk: 1.50           # Phạt jerk bậc 2 triệt rung 15 Hz
-  w_pwm_diff: 1.00              # Phạt trực tiếp bước nhảy PWM sau ramp
+  sigma_pos_m: 0.10
+  w_theta: 28.0
+  w_dtheta: 1.60                # Cho phép Kd_eff ~ 6-9 PWM/(°/s) để đỡ cú đẩy mạnh hơn nhưng vẫn < 12
+  w_pos: 0.60
+  w_vel: 1.80
+  w_action: 0.015
+  w_action_diff: 2.00
+  w_action_jerk: 1.50
+  w_pwm_diff: 1.20
   fall_penalty: 100.0
 
 rl_training:
@@ -98,17 +102,19 @@ rl_training:
   odd_symmetric: false
   fast_tanh: true               # Padé bậc 7 khớp bit-exact với C
   n_envs: 8
-  total_timesteps: 500000
+  total_timesteps: 700000
   learning_rate: 0.0003
   gamma: 0.99
   batch_size: 128
   n_steps: 512
+  a2c_n_steps: 16               # Tránh A2C dùng nhầm n_steps=512 của PPO
+  a2c_learning_rate: 0.0007
   ent_coef: 0.0005
-  eval_freq: 20000
+  eval_freq: 25000
 
 curriculum:
   - name: "stage1_balance"
-    timesteps: 120000
+    timesteps: 150000
     learning_rate: 0.0003
     env_overrides:
       gym_env:
@@ -121,44 +127,48 @@ curriculum:
         latency_steps_range: [1, 2]
         gyro_bias_range_dps: [0.0, 0.0]
   - name: "stage2_motor_delay"
-    timesteps: 180000
+    timesteps: 250000
     learning_rate: 0.0002
     env_overrides:
       gym_env:
         init_theta_max_deg: 4.5
         recenter_init_prob: 0.20
-        kick_prob: 0.30
-        kick_force_range: [0.15, 0.40]
+        kick_prob: 0.35
+        kick_force_range: [0.20, 0.55]
       domain_randomization:
         slope_range_deg: [-0.5, 0.5]
         zero_offset_range_deg: [-0.8, 0.8]
-        latency_steps_range: [1, 3]
+        latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
-    timesteps: 200000
+    timesteps: 300000
     learning_rate: 0.0001
     env_overrides: {}
 
 baseline_pid:
-  kp_angle: 170.0
+  kp_angle: 115.0
   ki_angle: 0.0
-  kd_angle: 13.0
+  kd_angle: 5.5
   kp_pos: 10.0
-  ki_pos: 0.8
-  kd_pos: 22.0
+  ki_pos: 1.0
+  kd_pos: 24.0
   tref_limit_deg: 8.0
-  pos_int_limit_deg: 2.5
-  tref_lpf_alpha: 0.25
+  pos_int_limit_deg: 3.2
+  tref_lpf_alpha: 0.35
+  use_com_state: true
+  com_height_m: 0.0329
 
 evaluation:
   test_vbats: [5.8, 6.0, 6.2]
   nominal_vbat: 6.0
-  test_kicks: [0.0, 0.30, -0.30, 0.50, -0.50]
-  zero_kicks: [0.40, -0.40]
-  long_kick: 0.30
+  test_kicks: [0.0, 0.40, -0.40, 0.70, -0.70]
+  zero_kicks: [0.50, -0.50]
+  long_kick: 0.40
+  hold_angle_deg: 1.0
+  hold_pos_m: 0.020
   stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
   stress_zero_offsets_deg: [-1.0, 1.0]
-  max_kd_dps: 14.0              # Chặn các model tự học Kd cao gây limit cycle 15 Hz
-  max_hf_pwm_rms: 140.0
+  max_kd_dps: 12.0              # Chặn các model tự học Kd cao gây limit cycle 15 Hz
+  max_hf_pwm_rms: 100.0
 
 export:
   checkpoint_dir: "outputs/checkpoints"

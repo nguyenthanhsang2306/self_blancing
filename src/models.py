@@ -276,26 +276,28 @@ class NumpyMLPPolicy:
 class CascadePIDBaselinePolicy:
     """
     Bộ điều khiển Cascade PID tham chiếu chuẩn theo firmware STM32 thực tế
-    (Project_self_tuning: PID 100/0/8.0 @ 200 Hz, PPID 8.5/0.6/11.5 @ 50 Hz)
+    (chốt thực nghiệm 09:29: PID 115/0/5.5 @ 200 Hz, PPID 10/1.0/24 @ 50 Hz, DEAD 125, RAMP 80)
     dùng để đối chứng công bằng với RL trên cùng môi trường mô phỏng.
     """
 
     def __init__(
         self,
-        kp_angle=100.0,
+        kp_angle=115.0,
         ki_angle=0.0,
-        kd_angle=8.0,
-        kp_pos=8.5,
-        ki_pos=0.6,
-        kd_pos=11.5,
+        kd_angle=5.5,
+        kp_pos=10.0,
+        ki_pos=1.0,
+        kd_pos=24.0,
         tref_limit_deg=8.0,
-        pos_int_limit_deg=2.5,
-        tref_lpf_alpha=0.25,
+        pos_int_limit_deg=3.2,
+        tref_lpf_alpha=0.35,
         pos_loop_divider=4,
         ts=0.005,
         max_pwm=999.0,
         ppo_boost=1.0,
         obs_inv_scale=None,
+        use_com_state=False,
+        com_height_m=0.0329,
     ):
         self.kp_angle = float(kp_angle)
         self.ki_angle = float(ki_angle)
@@ -311,6 +313,8 @@ class CascadePIDBaselinePolicy:
         self.max_pwm = float(max_pwm)
         self.ppo_boost = max(1e-6, float(ppo_boost))
         self.obs_inv_scale = obs_inv_scale
+        self.use_com_state = bool(use_com_state)
+        self.com_height_m = float(com_height_m)
         self.reset()
 
     def reset(self):
@@ -327,23 +331,31 @@ class CascadePIDBaselinePolicy:
         else:
             raw = x_obs[:4]
 
-        theta_deg = math.degrees(float(raw[0]))
-        dtheta_dps = math.degrees(float(raw[1]))
+        theta_rad = float(raw[0])
+        dtheta_rad = float(raw[1])
+        theta_deg = math.degrees(theta_rad)
+        dtheta_dps = math.degrees(dtheta_rad)
         x_m = float(raw[2])
         v_mps = float(raw[3])
+        if self.use_com_state:
+            x_ctrl = x_m + self.com_height_m * math.sin(theta_rad)
+            v_ctrl = v_mps + self.com_height_m * dtheta_rad * math.cos(theta_rad)
+        else:
+            x_ctrl = x_m
+            v_ctrl = v_mps
 
-        # Vòng ngoài 50 Hz giữ vị trí x = 0
+        # Vòng ngoài 50 Hz giữ vị trí x = 0 (khối tâm nếu use_com_state=True)
         self.pos_counter += 1
         if self.pos_counter >= self.pos_loop_divider:
             self.pos_counter = 0
             dt_p = self.ts * self.pos_loop_divider
             if self.ki_pos > 1e-6:
-                self.pos_integral += x_m * dt_p
+                self.pos_integral += x_ctrl * dt_p
                 max_int = self.pos_int_limit_deg / self.ki_pos
                 self.pos_integral = float(np.clip(self.pos_integral, -max_int, max_int))
             else:
                 self.pos_integral = 0.0
-            tref = -(self.kp_pos * x_m + self.ki_pos * self.pos_integral + self.kd_pos * v_mps)
+            tref = -(self.kp_pos * x_ctrl + self.ki_pos * self.pos_integral + self.kd_pos * v_ctrl)
             self.theta_ref = float(np.clip(tref, -self.tref_limit_deg, self.tref_limit_deg))
 
         self.theta_ref_filt += self.tref_lpf_alpha * (self.theta_ref - self.theta_ref_filt)
