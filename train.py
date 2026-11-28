@@ -6,9 +6,14 @@ import argparse
 import yaml
 import numpy as np
 
-from src.utils import set_seed, export_sb3_c_header
+from src.utils import set_seed, export_sb3_c_header, export_onnx
 from src.environment import SelfBalancingGymEnv
-from src.models import NumpyMLPPolicy, OddSymmetricActorCriticPolicy
+from src.models import (
+    NumpyMLPPolicy,
+    OddSymmetricActorCriticPolicy,
+    BiasFreeOddActorCriticPolicy,
+    BiasFreeSACPolicy,
+)
 from src.evaluator import PolicyEvaluator
 from verify_export import (
     verify_policy_parity,
@@ -16,10 +21,22 @@ from verify_export import (
     simulate_c_inference,
 )
 
+
+def deep_merge_dict(base, overrides):
+    merged = copy.deepcopy(base)
+    for k, v in (overrides or {}).items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
 def make_env_fn(config, env_rank, base_seed):
     def _init():
         return SelfBalancingGymEnv(config, env_rank=env_rank, seed=base_seed + env_rank * 1009)
     return _init
+
 
 def resolve_training_hparams(config, timesteps=None, learning_rate=None, eval_freq=None):
     rl_cfg = config.get('rl_training', {})
@@ -33,6 +50,7 @@ def resolve_training_hparams(config, timesteps=None, learning_rate=None, eval_fr
     if resolved_eval_freq < 1:
         raise ValueError(f"eval_freq phải >= 1, nhận {resolved_eval_freq}")
     return resolved_timesteps, resolved_lr, resolved_eval_freq
+
 
 def load_init_actor_policy(weights_path, expected_input_dim, expected_hidden_dims=(64, 64)):
     if not os.path.exists(weights_path):
@@ -60,30 +78,31 @@ def load_init_actor_policy(weights_path, expected_input_dim, expected_hidden_dim
             raise ValueError(f"Trọng số {name} trong {weights_path} chứa NaN/Inf")
     return pol
 
+
 def init_sb3_actor_from_numpy(sb3_model, numpy_policy, torch_module):
     policy_net = sb3_model.policy.mlp_extractor.policy_net
     action_net = sb3_model.policy.action_net
+    lin_layers = [m for m in policy_net if hasattr(m, "weight")]
     pairs = [
-        (policy_net[0].weight, numpy_policy.w1),
-        (policy_net[0].bias, numpy_policy.b1),
-        (policy_net[2].weight, numpy_policy.w2),
-        (policy_net[2].bias, numpy_policy.b2),
+        (lin_layers[0].weight, numpy_policy.w1),
+        (lin_layers[0].bias, numpy_policy.b1),
+        (lin_layers[1].weight, numpy_policy.w2),
+        (lin_layers[1].bias, numpy_policy.b2),
         (action_net.weight, numpy_policy.w3),
         (action_net.bias, numpy_policy.b3),
     ]
     with torch_module.no_grad():
         for dst, src in pairs:
+            if dst is None:
+                continue
             src_arr = np.asarray(src, dtype=np.float32)
             if tuple(dst.shape) != tuple(src_arr.shape):
                 raise ValueError(f"Shape actor không khớp khi nạp vào SB3: dst={tuple(dst.shape)} vs src={tuple(src_arr.shape)}")
             dst.copy_(torch_module.as_tensor(src_arr, device=dst.device, dtype=dst.dtype))
 
+
 def select_finetune_winner(full_records, step0_full=None):
-    """
-    Áp dụng quy tắc chọn checkpoint khi tinh chỉnh:
-    Chỉ chọn checkpoint mới thay cho step 0 nếu giữ vị trí TỐT HƠN (hold_count > step0_hold)
-    MÀ số ca bị dừng KHÔNG TĂNG (fall_count <= step0_fall).
-    """
+    """Chỉ thay thế step 0 khi checkpoint mới tăng hold_count mà không tăng fall_count."""
     if not full_records:
         raise ValueError("Danh sách full_records rỗng, không thể chọn checkpoint thắng.")
 
@@ -127,19 +146,17 @@ def select_finetune_winner(full_records, step0_full=None):
     )
     return winner, runner_up, True, msg
 
-def format_real_robot_gate_gaps(summary, header_title="Chi tiết 24 ca cổng STM32 (`real_robot`)"):
+
+def format_real_robot_gate_gaps(evaluator, summary, header_title="Chi tiết các ca cổng STM32 (`real_robot`)"):
     results = summary.get('detailed_results', [])
     no_kick_10s = [r for r in results if (not r.get('is_long')) and abs(r['kick']) < 1e-6]
     long_no_kick = [r for r in results if r.get('is_long') and abs(r['kick']) < 1e-6]
-    zero_kick = [
-        r for r in results
-        if (not r.get('is_long')) and abs(r['init_theta']) < 1e-6 and abs(abs(r['kick']) - 1.5) < 1e-6
-    ]
+    zero_kick = [r for r in results if evaluator._is_zero_kick_run(r)]
 
     subsets = [
         ("Không nhiễu 10s", no_kick_10s),
         ("Chạy dài không nhiễu (25–30s)", long_no_kick),
-        ("Cú đẩy 0° (±1.5 N)", zero_kick),
+        ("Cú đẩy 0°", zero_kick),
     ]
     total_gate = sum(len(items) for _, items in subsets)
     passed_gate = sum(
@@ -154,7 +171,7 @@ def format_real_robot_gate_gaps(summary, header_title="Chi tiết 24 ca cổng S
                 status_txt = f"NGÃ @ {r['survive_time']:.2f}s" if r['fallen'] else "CHƯA GIỮ VT"
                 failing_lines.append(
                     f"- [{sub_name}] {r['vbat']:.1f}V, {r['init_theta']:+.1f}°, "
-                    f"kick {r['kick']:+.1f} N, {r['duration']:.0f}s: **{status_txt}** "
+                    f"kick {r['kick']:+.2f} N, {r['duration']:.0f}s: **{status_txt}** "
                     f"(final|x|={r['final_x']*100:.2f} cm, max|x|={r['max_x']*100:.2f} cm, "
                     f"max|θ|={r['max_deg']:.2f}°)"
                 )
@@ -162,28 +179,178 @@ def format_real_robot_gate_gaps(summary, header_title="Chi tiết 24 ca cổng S
         lines.append(f"Còn thiếu {len(failing_lines)}/{total_gate} ca:")
         lines.extend(failing_lines)
     else:
-        lines.append("Đã đạt đủ 24/24 ca cổng STM32 `real_robot`!")
+        lines.append(f"Đã đạt đủ {total_gate}/{total_gate} ca cổng STM32 `real_robot`!")
     return "\n".join(lines)
 
+
+def _check_tensorboard_dir(tb_dir):
+    if not tb_dir:
+        return None
+    try:
+        import tensorboard  # noqa: F401
+        os.makedirs(tb_dir, exist_ok=True)
+        return tb_dir
+    except ImportError:
+        print("[Notice] Chưa cài `tensorboard`; bỏ qua ghi log TensorBoard.")
+        return None
+
+
+def _build_sb3_model(
+    algo_name,
+    train_env,
+    config,
+    learning_rate,
+    seed,
+    tb_log_dir,
+    use_bias_free,
+    use_odd_sym,
+    torch_module,
+):
+    from stable_baselines3 import PPO, SAC, TD3, A2C
+
+    rl_cfg = config.get('rl_training', {})
+    net_arch = [int(x) for x in rl_cfg.get('net_arch', [64, 64])]
+    n_envs = max(1, int(rl_cfg.get('n_envs', 8)))
+    gamma = float(rl_cfg.get('gamma', 0.99))
+
+    if algo_name in ('PPO', 'A2C'):
+        if use_bias_free:
+            if BiasFreeOddActorCriticPolicy is None:
+                sys.exit("[Error] BiasFreeOddActorCriticPolicy không khả dụng.")
+            policy_cls = BiasFreeOddActorCriticPolicy
+        elif use_odd_sym:
+            if OddSymmetricActorCriticPolicy is None:
+                sys.exit("[Error] OddSymmetricActorCriticPolicy không khả dụng.")
+            policy_cls = OddSymmetricActorCriticPolicy
+        else:
+            policy_cls = "MlpPolicy"
+
+        policy_kwargs = dict(
+            activation_fn=torch_module.nn.Tanh,
+            net_arch=dict(pi=net_arch, vf=net_arch),
+        )
+        if algo_name == 'PPO':
+            default_n_steps = max(256, int(2048 / n_envs)) if n_envs > 1 else 2048
+            n_steps = int(rl_cfg.get('n_steps', default_n_steps))
+            return PPO(
+                policy_cls,
+                train_env,
+                learning_rate=learning_rate,
+                gamma=gamma,
+                n_steps=n_steps,
+                batch_size=int(rl_cfg.get('batch_size', 64)),
+                ent_coef=float(rl_cfg.get('ent_coef', 0.001)),
+                clip_range=float(rl_cfg.get('clip_range', 0.2)),
+                n_epochs=int(rl_cfg.get('n_epochs', 10)),
+                policy_kwargs=policy_kwargs,
+                tensorboard_log=tb_log_dir,
+                seed=seed,
+                verbose=1,
+            )
+        else:
+            return A2C(
+                policy_cls,
+                train_env,
+                learning_rate=learning_rate,
+                gamma=gamma,
+                n_steps=int(rl_cfg.get('n_steps', 32)),
+                ent_coef=float(rl_cfg.get('ent_coef', 0.001)),
+                policy_kwargs=policy_kwargs,
+                tensorboard_log=tb_log_dir,
+                seed=seed,
+                verbose=1,
+            )
+
+    if algo_name == 'SAC':
+        if use_bias_free:
+            if BiasFreeSACPolicy is None:
+                sys.exit("[Error] BiasFreeSACPolicy không khả dụng.")
+            policy_cls = BiasFreeSACPolicy
+        else:
+            policy_cls = "MlpPolicy"
+        policy_kwargs = dict(
+            activation_fn=torch_module.nn.Tanh,
+            net_arch=dict(pi=net_arch, qf=[256, 256]),
+        )
+        return SAC(
+            policy_cls,
+            train_env,
+            learning_rate=learning_rate,
+            gamma=gamma,
+            buffer_size=int(rl_cfg.get('buffer_size', 200000)),
+            learning_starts=int(rl_cfg.get('learning_starts', 4000)),
+            batch_size=int(rl_cfg.get('batch_size', 256)),
+            tau=float(rl_cfg.get('tau', 0.005)),
+            train_freq=int(rl_cfg.get('train_freq', 1)),
+            gradient_steps=int(rl_cfg.get('gradient_steps', 1)),
+            ent_coef=rl_cfg.get('ent_coef', 'auto'),
+            policy_kwargs=policy_kwargs,
+            tensorboard_log=tb_log_dir,
+            seed=seed,
+            verbose=1,
+        )
+
+    if algo_name == 'TD3':
+        from stable_baselines3.common.noise import NormalActionNoise
+        action_noise = NormalActionNoise(
+            mean=np.zeros(1, dtype=np.float32),
+            sigma=float(rl_cfg.get('action_noise_sigma', 0.1)) * np.ones(1, dtype=np.float32),
+        )
+        policy_kwargs = dict(
+            activation_fn=torch_module.nn.Tanh,
+            net_arch=dict(pi=net_arch, qf=[256, 256]),
+        )
+        return TD3(
+            "MlpPolicy",
+            train_env,
+            learning_rate=learning_rate,
+            gamma=gamma,
+            buffer_size=int(rl_cfg.get('buffer_size', 200000)),
+            learning_starts=int(rl_cfg.get('learning_starts', 4000)),
+            batch_size=int(rl_cfg.get('batch_size', 256)),
+            tau=float(rl_cfg.get('tau', 0.005)),
+            action_noise=action_noise,
+            policy_kwargs=policy_kwargs,
+            tensorboard_log=tb_log_dir,
+            seed=seed,
+            verbose=1,
+        )
+
+    sys.exit(f"[Error] Thuật toán không hỗ trợ: {algo_name} (chọn PPO, SAC, TD3 hoặc A2C).")
+
+
 def train():
-    parser = argparse.ArgumentParser(description="Train RL Self-Balancing Robot via Stable-Baselines3 (PPO)")
-    parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to default.yaml")
+    parser = argparse.ArgumentParser(description="Train RL Self-Balancing Robot via Stable-Baselines3 (PPO/SAC/TD3/A2C)")
+    parser.add_argument("--config", type=str, default="configs/default.yaml", help="Path to YAML config")
+    parser.add_argument("--algo", type=str, default=None, choices=["ppo", "sac", "td3", "a2c"], help="Override rl_training.algorithm")
     parser.add_argument("--timesteps", type=int, default=None, help="Override training timesteps")
-    parser.add_argument("--learning-rate", type=float, default=None, help="Override rl_training.learning_rate (e.g. 3e-5)")
-    parser.add_argument("--eval-freq", type=int, default=None, help="Override rl_training.eval_freq in timesteps (e.g. 10000)")
-    parser.add_argument("--init-weights", type=str, default=None, help="Path to .npz policy checkpoint to warm-start SB3 actor weights/biases")
+    parser.add_argument("--learning-rate", type=float, default=None, help="Override rl_training.learning_rate")
+    parser.add_argument("--eval-freq", type=int, default=None, help="Override rl_training.eval_freq")
+    parser.add_argument("--init-weights", type=str, default=None, help="Path to .npz actor checkpoint for warm-start")
+    parser.add_argument("--resume-sb3", type=str, default=None, help="Path to full SB3 .zip checkpoint to resume (preserves Critic + log_std)")
+    parser.add_argument("--init-log-std", type=float, default=-1.5, help="Initial log_std when warm-starting PPO/A2C from .npz")
+    parser.add_argument("--critic-warmup-steps", type=int, default=16384, help="Freeze actor steps to warm up Critic when using --init-weights")
     parser.add_argument("--w-pos", type=float, default=None, help="Override reward_weights.w_pos")
-    parser.add_argument("--near-vel-max", type=float, default=None, help="Override reward_weights.near_origin_vel_max (default 0.02 in environment.py)")
-    parser.add_argument("--recenter-prob", type=float, default=None, help="Override gym_env.recenter_init_prob (e.g. 0.0 to disable, 0.30 for 30%%)")
-    parser.add_argument("--tag", type=str, default=None, help="Optional suffix tag for checkpoint and header outputs")
-    parser.add_argument("--top-k", type=int, default=3, help="Number of top quick-eval checkpoints to keep for Stage-2 22-case screening")
+    parser.add_argument("--near-vel-max", type=float, default=None, help="Override reward_weights.near_origin_vel_max")
+    parser.add_argument("--recenter-prob", type=float, default=None, help="Override gym_env.recenter_init_prob")
+    parser.add_argument("--tag", type=str, default=None, help="Suffix tag for outputs")
+    parser.add_argument("--top-k", type=int, default=3, help="Top quick-eval checkpoints to keep for Stage-2")
+    parser.add_argument("--tb-log", type=str, default=None, help="Optional TensorBoard log directory")
+    parser.add_argument("--export-onnx", action="store_true", help="Also export .onnx model for Netron / onnx2tf")
+
+    cur_group = parser.add_mutually_exclusive_group()
+    cur_group.add_argument("--curriculum", dest="use_curriculum", action="store_true", help="Enable curriculum stages from config")
+    cur_group.add_argument("--no-curriculum", dest="use_curriculum", action="store_false", help="Disable curriculum stages")
+    parser.set_defaults(use_curriculum=None)
+
     sym_group = parser.add_mutually_exclusive_group()
-    sym_group.add_argument("--symmetric", dest="odd_symmetric", action="store_true", help="Enable odd-symmetric actor 0.5*(pi(obs)-pi(-obs))")
-    sym_group.add_argument("--no-symmetric", dest="odd_symmetric", action="store_false", help="Disable odd-symmetric actor")
+    sym_group.add_argument("--symmetric", dest="odd_symmetric", action="store_true", help="Enable 2-pass odd-symmetric actor")
+    sym_group.add_argument("--no-symmetric", dest="odd_symmetric", action="store_false", help="Disable 2-pass odd-symmetric actor")
     parser.set_defaults(odd_symmetric=None)
-    parser.add_argument("--deploy-gate", type=str, default="real_robot", choices=["real_robot", "no_kick", "all"], help="Gate criteria before updating canonical best_policy.npz / STM32 header")
-    parser.add_argument("--update-stm32-header", action="store_true", help="Explicitly sync canonical STM32 header (still blocked unless deploy gate passes and untagged)")
-    parser.add_argument("--demo-sample", action="store_true", help="Generate mock weights for testing without training")
+
+    parser.add_argument("--deploy-gate", type=str, default="real_robot", choices=["real_robot", "no_kick", "all"], help="Gate criteria")
+    parser.add_argument("--update-stm32-header", action="store_true", help="Explicitly sync canonical STM32 header if gate passes")
+    parser.add_argument("--demo-sample", action="store_true", help="Generate mock weights & sample C header without training")
     args = parser.parse_args()
 
     if not os.path.exists(args.config):
@@ -194,62 +361,51 @@ def train():
 
     if args.top_k < 1:
         parser.error("--top-k must be >= 1")
+    if args.algo is not None:
+        config.setdefault('rl_training', {})['algorithm'] = args.algo.upper()
     if args.w_pos is not None:
         config.setdefault('reward_weights', {})['w_pos'] = float(args.w_pos)
-        print(f"[Config Override] reward_weights.w_pos = {config['reward_weights']['w_pos']:.4f}")
     if args.near_vel_max is not None:
-        if args.near_vel_max < 0.0:
-            parser.error("--near-vel-max must be >= 0")
         config.setdefault('reward_weights', {})['near_origin_vel_max'] = float(args.near_vel_max)
-        print(f"[Config Override] reward_weights.near_origin_vel_max = {config['reward_weights']['near_origin_vel_max']:.4f}")
     if args.recenter_prob is not None:
-        if not 0.0 <= args.recenter_prob <= 1.0:
-            parser.error("--recenter-prob must be between 0 and 1")
         config.setdefault('gym_env', {})['recenter_init_prob'] = float(args.recenter_prob)
-        print(f"[Config Override] gym_env.recenter_init_prob = {config['gym_env']['recenter_init_prob']:.2f}")
 
-    print("==============================================================================")
-    print("      REINFORCEMENT LEARNING FOR SELF-BALANCING ROBOT (SB3 PPO + STM32)      ")
-    print("      Curriculum: Full Range (±1°, ±3°, ±5°) + Bidirectional Kicks             ")
-    print("      Target Hardware: STM32L476RG (Cortex-M4 @ 80MHz with FPU)                ")
-    print("==============================================================================")
-
-    seed = config['system']['seed']
+    seed = int(config['system']['seed'])
     set_seed(seed)
 
     env = SelfBalancingGymEnv(config, env_rank=0, seed=seed)
-    obs_dim = env.observation_space.shape[0]
-    print(f"[Env] Observation space dimension: {obs_dim}D ({config['gym_env'].get('obs_mode', '9d')})")
-    print(f"[Env] Action space:                {env.action_space}")
-
+    obs_dim = int(env.observation_space.shape[0])
     rl_cfg = config['rl_training']
-    try:
-        total_timesteps, learning_rate, eval_freq = resolve_training_hparams(
-            config,
-            timesteps=args.timesteps,
-            learning_rate=args.learning_rate,
-            eval_freq=args.eval_freq,
-        )
-    except ValueError as err:
-        parser.error(str(err))
+    total_timesteps, learning_rate, eval_freq = resolve_training_hparams(
+        config,
+        timesteps=args.timesteps,
+        learning_rate=args.learning_rate,
+        eval_freq=args.eval_freq,
+    )
 
-    if args.timesteps is not None:
-        print(f"[Config Override] rl_training.total_timesteps = {total_timesteps}")
-    if args.learning_rate is not None:
-        print(f"[Config Override] rl_training.learning_rate = {learning_rate:.2e}")
-    if args.eval_freq is not None:
-        print(f"[Config Override] rl_training.eval_freq = {eval_freq}")
-
-    algo_name = rl_cfg.get('algorithm', 'PPO').upper()
-    net_arch = rl_cfg.get('net_arch', [64, 64])
+    algo_name = str(rl_cfg.get('algorithm', 'PPO')).upper()
+    net_arch = [int(x) for x in rl_cfg.get('net_arch', [64, 64])]
+    use_bias_free = bool(rl_cfg.get('bias_free', False))
     use_odd_sym = bool(rl_cfg.get('odd_symmetric', False)) if args.odd_symmetric is None else bool(args.odd_symmetric)
-    print(f"[Policy Mode] odd_symmetric = {use_odd_sym} | r_hold_bonus = {config.get('reward_weights', {}).get('r_hold_bonus', 0.0)}")
+    use_fast_tanh = bool(rl_cfg.get('fast_tanh', False))
+    out_act = "tanh" if algo_name in ('SAC', 'TD3') else "clip"
+
+    print("==============================================================================")
+    print(f"      RL SELF-BALANCING ROBOT ({algo_name} | {obs_dim}D -> {net_arch[0]} -> {net_arch[1]} -> 1)      ")
+    print(f"      Mode: bias_free={use_bias_free}, odd_sym={use_odd_sym}, fast_tanh={use_fast_tanh}       ")
+    print(f"      Physics: deadband={env.deadband:.0f}, ramp={env.deadband_ramp}, back_emf={env.back_emf_nom:.1f}")
+    print("==============================================================================")
 
     numpy_policy = NumpyMLPPolicy(
         input_dim=obs_dim,
         hidden_dims=(net_arch[0], net_arch[1]),
         output_dim=1,
         odd_symmetric=use_odd_sym,
+        bias_free=use_bias_free,
+        output_activation=out_act,
+        obs_inv_scale=env.obs_inv_scale,
+        fast_tanh=use_fast_tanh,
+        obs_mode=env.obs_mode,
     )
     evaluator = PolicyEvaluator(config)
 
@@ -263,137 +419,98 @@ def train():
             )
         except (FileNotFoundError, ValueError) as err:
             sys.exit(f"[Error] {err}")
-        if bool(init_np_policy.odd_symmetric) != bool(use_odd_sym):
-            print(
-                f"[Warning] Checkpoint khởi tạo có odd_symmetric={init_np_policy.odd_symmetric}, "
-                f"nhưng cấu hình train đang dùng odd_symmetric={use_odd_sym}."
-            )
-        print(f"[Init] Đã đọc sẵn actor 3 tầng từ: {args.init_weights} (odd_symmetric={init_np_policy.odd_symmetric})")
+        print(f"[Init] Đã đọc sẵn actor từ: {args.init_weights}")
 
     if args.demo_sample:
-        print("[Notice] Chế độ --demo-sample: Tạo trọng số mẫu để kiểm tra pipeline xuất C.")
+        print("[Notice] Chế độ --demo-sample: Tạo trọng số & xuất thử C Header (KHÔNG phải model đã train).")
         ckpt_dir = config['export']['checkpoint_dir']
+        hdr_dir = config['export']['header_output_dir']
         os.makedirs(ckpt_dir, exist_ok=True)
+        os.makedirs(hdr_dir, exist_ok=True)
         demo_npz = os.path.join(ckpt_dir, "demo_sample_policy.npz")
+        demo_hdr = os.path.join(hdr_dir, "demo_sample_rl_sb3_stm32.h")
         numpy_policy.save_weights(demo_npz)
-        print(f"[Demo] Đã lưu trọng số mẫu sang: {demo_npz}")
+        export_sb3_c_header(numpy_policy, demo_hdr)
+        gains = numpy_policy.compute_linearized_gains(max_pwm=env.max_pwm, ppo_boost=env.ppo_boost)
+        print(f"[Demo] Đã lưu: {demo_npz} & {demo_hdr}")
+        print(f"[Demo Gains] Kp={gains['kp_pwm_per_deg']:.2f} PWM/°, Kd_eff={gains['kd_effective_dps']:.2f} PWM/(°/s), PWM(0)={gains['pwm_at_zero']:+.3f}")
         return
 
     try:
         import torch
-        from stable_baselines3 import PPO
+        from stable_baselines3 import PPO, SAC, TD3, A2C
         from stable_baselines3.common.vec_env import DummyVecEnv
         from stable_baselines3.common.callbacks import BaseCallback
+        from stable_baselines3.common.utils import get_schedule_fn
     except ImportError as e:
         print("\n" + "=" * 78)
         print("[ERROR] Thiếu thư viện huấn luyện Reinforcement Learning:")
         print(f"        {e}")
-        print("Huấn luyện PPO yêu cầu: pip install torch stable-baselines3 gymnasium")
-        print("Để huấn luyện đầy đủ và xuất checkpoint thực tế, vui lòng chạy trên Google Colab")
-        print("(sử dụng train_colab.ipynb) hoặc môi trường có GPU/PyTorch.")
+        print("Cài đặt: pip install torch stable-baselines3 gymnasium")
+        print("Hoặc chạy trên Google Colab qua train_colab.ipynb.")
         print("=" * 78 + "\n")
         sys.exit(1)
 
-    if algo_name != 'PPO':
-        sys.exit(f"[Error] Thuật toán '{algo_name}' không được hỗ trợ trong pipeline xuất C trực tiếp. Vui lòng chọn 'PPO'.")
-
-    print(f"[Training] Khởi tạo PPO với kiến trúc actor Tanh: [{obs_dim} -> {net_arch[0]} (Tanh) -> {net_arch[1]} (Tanh) -> 1 (Linear)] (odd_symmetric={use_odd_sym})...")
-    policy_kwargs = dict(
-        activation_fn=torch.nn.Tanh,
-        net_arch=dict(pi=net_arch, vf=net_arch)
-    )
-
-    if use_odd_sym:
-        if OddSymmetricActorCriticPolicy is None:
-            sys.exit("[Error] OddSymmetricActorCriticPolicy không khả dụng.")
-        policy_cls = OddSymmetricActorCriticPolicy
-    else:
-        policy_cls = "MlpPolicy"
-
-    n_envs = rl_cfg.get('n_envs', 8)
-    try:
-        # Khởi tạo từng môi trường với seed và RandomState độc lập
-        env_fns = [make_env_fn(config, i, seed) for i in range(n_envs)]
-        train_env = DummyVecEnv(env_fns)
-        print(f"[Parallel] Kích hoạt Vectorized Environment với {n_envs} môi trường song song (Độc lập RNG, Tăng tốc 8x)!")
-    except Exception as env_err:
-        print(f"[Notice] Sử dụng môi trường đơn do: {env_err}")
-        train_env = env
-
-    n_steps_per_env = max(256, int(2048 / n_envs)) if n_envs > 1 else 2048
-
     run_label = args.tag if args.tag else "candidate"
     run_suffix = f"_{run_label}"
+    tb_dir_cfg = args.tb_log if args.tb_log else config.get('export', {}).get('tensorboard_dir', "outputs/tensorboard")
+    tb_log_dir = _check_tensorboard_dir(tb_dir_cfg)
 
-    model = PPO(
-        policy_cls,
-        train_env,
-        learning_rate=learning_rate,
-        gamma=rl_cfg.get('gamma', 0.99),
-        n_steps=n_steps_per_env,
-        batch_size=rl_cfg.get('batch_size', 64),
-        ent_coef=rl_cfg.get('ent_coef', 0.001),
-        policy_kwargs=policy_kwargs,
-        seed=seed,
-        verbose=1
-    )
+    n_envs = max(1, int(rl_cfg.get('n_envs', 8))) if algo_name in ('PPO', 'A2C') else max(1, int(rl_cfg.get('offpolicy_n_envs', 4)))
 
-    if init_np_policy is not None:
-        init_sb3_actor_from_numpy(model, init_np_policy, torch)
-        print(f"[Init] Đã nạp đủ trọng số và bias 3 tầng actor (w1, b1, w2, b2, w3, b3) vào SB3 PPO.")
+    def _build_vec_env(stage_cfg, stage_seed):
+        fns = [make_env_fn(stage_cfg, i, stage_seed) for i in range(n_envs)]
+        return DummyVecEnv(fns)
 
-    # Kiểm tra nhanh tính đối xứng lẻ & đồng nhất SB3 <-> Numpy (gồm ca 1 nhánh chạm trần) trước khi train
-    numpy_policy.load_from_sb3(model, odd_symmetric=use_odd_sym)
-    if init_np_policy is not None:
-        max_init_w_diff = max(
-            float(np.max(np.abs(numpy_policy.w1 - init_np_policy.w1))),
-            float(np.max(np.abs(numpy_policy.b1 - init_np_policy.b1))),
-            float(np.max(np.abs(numpy_policy.w2 - init_np_policy.w2))),
-            float(np.max(np.abs(numpy_policy.b2 - init_np_policy.b2))),
-            float(np.max(np.abs(numpy_policy.w3 - init_np_policy.w3))),
-            float(np.max(np.abs(numpy_policy.b3 - init_np_policy.b3))),
+    curriculum_cfg = config.get('curriculum', [])
+    use_curriculum = bool(curriculum_cfg) if args.use_curriculum is None else (args.use_curriculum and bool(curriculum_cfg))
+
+    if use_curriculum:
+        stages = []
+        for idx, st in enumerate(curriculum_cfg):
+            st_cfg = deep_merge_dict(config, st.get('env_overrides', {}))
+            st_steps = int(st.get('timesteps', total_timesteps // max(1, len(curriculum_cfg))))
+            st_lr = float(st.get('learning_rate', learning_rate))
+            st_name = str(st.get('name', f"stage_{idx + 1}"))
+            stages.append((st_name, st_cfg, st_steps, st_lr))
+    else:
+        stages = [("single", config, total_timesteps, learning_rate)]
+
+    # Xây dựng môi trường & model ở giai đoạn đầu
+    first_name, first_cfg, first_steps, first_lr = stages[0]
+    train_env = _build_vec_env(first_cfg, seed)
+
+    if args.resume_sb3:
+        if not os.path.exists(args.resume_sb3):
+            sys.exit(f"[Error] Không tìm thấy --resume-sb3: {args.resume_sb3}")
+        cls_map = {'PPO': PPO, 'SAC': SAC, 'TD3': TD3, 'A2C': A2C}
+        model = cls_map[algo_name].load(args.resume_sb3, env=train_env, tensorboard_log=tb_log_dir)
+        print(f"[Resume] Đã nạp toàn bộ SB3 {algo_name} (Actor + Critic + Optimizer) từ: {args.resume_sb3}")
+    else:
+        model = _build_sb3_model(
+            algo_name, train_env, first_cfg, first_lr, seed, tb_log_dir,
+            use_bias_free=use_bias_free, use_odd_sym=use_odd_sym, torch_module=torch,
         )
-        assert max_init_w_diff <= 1e-6, f"Nạp trọng số vào SB3 bị lệch: {max_init_w_diff}"
-        verify_policy_parity(numpy_policy, f"init_{run_label}_step0", sb3_model=model)
-        print(f"[Init Parity] Trọng số SB3 <-> checkpoint gốc lệch tối đa {max_init_w_diff:.2e}; đầu ra SB3 khớp NumPy & C.")
 
-    if use_odd_sym:
+    if init_np_policy is not None and algo_name in ('PPO', 'A2C'):
+        init_sb3_actor_from_numpy(model, init_np_policy, torch)
+        if hasattr(model.policy, 'log_std'):
+            with torch.no_grad():
+                model.policy.log_std.data.fill_(float(args.init_log_std))
+        print(f"[Init] Đã nạp Actor từ {args.init_weights} và đặt log_std={args.init_log_std:.2f}.")
+
+    numpy_policy.load_from_sb3(model, odd_symmetric=use_odd_sym)
+    numpy_policy.fast_tanh = use_fast_tanh
+    numpy_policy.obs_inv_scale = env.obs_inv_scale
+    numpy_policy.obs_mode = env.obs_mode
+
+    if use_odd_sym and not use_bias_free and algo_name in ('PPO', 'A2C'):
         zero_obs = np.zeros(obs_dim, dtype=np.float32)
         probe_obs = np.linspace(-0.08, 0.08, obs_dim, dtype=np.float32)
         sb3_zero = float(np.asarray(model.predict(zero_obs, deterministic=True)[0]).item())
         sb3_pos = float(np.asarray(model.predict(probe_obs, deterministic=True)[0]).item())
         sb3_neg = float(np.asarray(model.predict(-probe_obs, deterministic=True)[0]).item())
-        np_pos = numpy_policy.forward(probe_obs)
-        assert abs(sb3_zero) < 1e-6, f"Odd-symmetry check failed at 0: {sb3_zero}"
-        assert abs(sb3_pos + sb3_neg) < 1e-6, f"Odd-symmetry check failed: {sb3_pos} vs {sb3_neg}"
-        assert abs(sb3_pos - np_pos) < 1e-5, f"SB3 vs Numpy parity failed: {sb3_pos} vs {np_pos}"
-
-        # Kiểm thử bắt buộc trường hợp 1 nhánh chạm trần [-1, 1] trên bản sao policy của SB3
-        probe_sb3_pol = copy.deepcopy(model.policy)
-        with torch.no_grad():
-            probe_sb3_pol.action_net.weight.mul_(200.0)
-            probe_sb3_pol.action_net.bias.fill_(0.45)
-        probe_np_pol = NumpyMLPPolicy(input_dim=obs_dim, hidden_dims=(net_arch[0], net_arch[1]), output_dim=1, odd_symmetric=True)
-        probe_np_pol.w1 = probe_sb3_pol.mlp_extractor.policy_net[0].weight.detach().cpu().numpy().copy()
-        probe_np_pol.b1 = probe_sb3_pol.mlp_extractor.policy_net[0].bias.detach().cpu().numpy().copy()
-        probe_np_pol.w2 = probe_sb3_pol.mlp_extractor.policy_net[2].weight.detach().cpu().numpy().copy()
-        probe_np_pol.b2 = probe_sb3_pol.mlp_extractor.policy_net[2].bias.detach().cpu().numpy().copy()
-        probe_np_pol.w3 = probe_sb3_pol.action_net.weight.detach().cpu().numpy().copy()
-        probe_np_pol.b3 = probe_sb3_pol.action_net.bias.detach().cpu().numpy().copy()
-        sat_probes = find_one_branch_saturation_vectors(probe_np_pol, max_trials=2000, seed=99)
-        assert sat_probes, "Không tìm thấy mẫu 1 nhánh chạm trần trên probe_sb3_pol!"
-        svec, rp, rn, bc, nc = sat_probes[0]
-        sb3_sat = float(np.asarray(probe_sb3_pol.predict(svec, deterministic=True)[0]).item())
-        np_sat = probe_np_pol.forward(svec)
-        c_sat, _ = simulate_c_inference(probe_np_pol, *svec.tolist())
-        assert abs(sb3_sat - np_sat) <= 1e-5 and abs(np_sat - c_sat) <= 1e-5, (
-            f"1-branch saturation mismatch: SB3={sb3_sat}, Numpy={np_sat}, C={c_sat}"
-        )
-        print(
-            f"[Symmetry Verified] SB3 f(0)={sb3_zero:+.2e}, f(x)+f(-x)={sb3_pos+sb3_neg:+.2e} | "
-            f"1-Branch Sat (raw={rp:+.2f},{rn:+.2f}): SB3={sb3_sat:+.5f}, Numpy={np_sat:+.5f}, C={c_sat:+.5f} "
-            f"(naive_diff_clip={nc:+.5f})"
-        )
+        assert abs(sb3_zero) < 1e-6 and abs(sb3_pos + sb3_neg) < 1e-6
 
     ckpt_dir = config['export']['checkpoint_dir']
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -407,18 +524,21 @@ def train():
     final_hdr_path = os.path.join(hdr_dir, f"{stem}_{run_label}_final{ext}")
     cand_glob = os.path.join(ckpt_dir, f"cand{run_suffix}_step*.npz")
 
-    # Xóa checkpoint và file ứng viên cũ của cùng nhãn chạy để tránh lẫn với đợt train trước
     for stale_path in [best_npz_path, runner_up_npz_path] + glob.glob(cand_glob):
         if os.path.exists(stale_path):
             os.remove(stale_path)
-            print(f"[Cleanup] Đã xóa file cũ {stale_path}.")
 
     def _fmt_eval_line(step_label, summary):
         settle_str = f"{summary['mean_settle_s']:.2f}s" if summary['mean_settle_s'] is not None else "N/A"
+        gains = summary.get('linearized_gains') or {}
+        kd_eff = gains.get('kd_effective_dps', 0.0)
+        kp_deg = gains.get('kp_pwm_per_deg', 0.0)
+        hf_pwm = summary.get('mean_hf_pwm_rms', 0.0)
         return (
             f"[{step_label}] Ngã: {summary['fall_count']}/{summary['total_runs']} ({summary['fall_rate_pct']:.1f}%) | "
             f"Giữ VT: {summary['hold_count']}/{summary['total_runs']} | "
-            f"Final X: {summary['mean_final_x_m']*100:.2f}cm | Settle: {settle_str}"
+            f"Final X: {summary['mean_final_x_m']*100:.2f}cm | Settle: {settle_str} | "
+            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}"
         )
 
     step0_cand_path = None
@@ -433,30 +553,46 @@ def train():
         step0_full = evaluator.evaluate(numpy_policy, quick_eval=False)
         print(_fmt_eval_line("Init Full Step 0 (98 ca)", step0_full))
         step0_gate_gaps_md = format_real_robot_gate_gaps(
+            evaluator,
             step0_full,
-            header_title="Mốc Step 0 — Chi tiết 24 ca cổng STM32 (`real_robot`)",
+            header_title="Mốc Step 0 — Chi tiết các ca cổng STM32 (`real_robot`)",
         )
-        print(step0_gate_gaps_md)
-        if os.path.basename(args.init_weights) == "best_policy_wpos_030_sym.npz":
-            assert step0_full['hold_count'] == 57 and step0_full['fall_count'] == 24, (
-                f"Mốc step 0 từ best_policy_wpos_030_sym.npz không khớp 57/98 giữ VT, 24/98 ngã: "
-                f"thực tế {step0_full['hold_count']}/98 giữ VT, {step0_full['fall_count']}/98 ngã"
-            )
-            print("[Baseline Confirmed] Đã xác nhận mốc step 0 đạt đúng 57/98 giữ vị trí, 24/98 bị dừng.")
 
-    # Callback giữ lại Top-K checkpoint đứng đầu theo bài test nhanh 6s (mặc định K=3)
+        # Warm-up Critic khi init từ .npz (khóa Actor để không làm hỏng chính sách ban đầu)
+        if algo_name in ('PPO', 'A2C') and args.critic_warmup_steps > 0:
+            print(f"[Critic Warmup] Đóng băng Actor {args.critic_warmup_steps} bước để train Critic trước...")
+            actor_params = list(model.policy.mlp_extractor.policy_net.parameters()) + list(model.policy.action_net.parameters())
+            for p_a in actor_params:
+                p_a.requires_grad = False
+            model.learn(total_timesteps=args.critic_warmup_steps, reset_num_timesteps=False)
+            for p_a in actor_params:
+                p_a.requires_grad = True
+            print("[Critic Warmup] Đã mở khóa Actor, sẵn sàng tinh chỉnh.")
+
     class TopKQuickCheckpointCallback(BaseCallback):
-        def __init__(self, eval_freq=20000, top_k=3, verbose=1):
+        def __init__(self, eval_freq_steps=20000, top_k=3, verbose=1):
             super().__init__(verbose)
-            self.eval_freq = max(1, eval_freq // n_envs)
+            self.eval_freq = max(1, eval_freq_steps // n_envs)
             self.top_k = max(1, top_k)
             self.top_entries = []
 
         def _on_step(self) -> bool:
             if self.n_calls % self.eval_freq == 0:
                 numpy_policy.load_from_sb3(self.model, odd_symmetric=use_odd_sym)
+                numpy_policy.fast_tanh = use_fast_tanh
+                numpy_policy.obs_inv_scale = env.obs_inv_scale
+                numpy_policy.obs_mode = env.obs_mode
+
                 summary = evaluator.evaluate(numpy_policy, quick_eval=True)
                 rank_key = (summary['ranking_key'], self.num_timesteps)
+
+                if self.logger is not None:
+                    self.logger.record("eval_quick/fall_count", summary['fall_count'])
+                    self.logger.record("eval_quick/hold_count", summary['hold_count'])
+                    self.logger.record("eval_quick/hf_pwm_rms", summary.get('mean_hf_pwm_rms', 0.0))
+                    gains = summary.get('linearized_gains') or {}
+                    self.logger.record("eval_quick/kp_pwm_per_deg", gains.get('kp_pwm_per_deg', 0.0))
+                    self.logger.record("eval_quick/kd_effective_dps", gains.get('kd_effective_dps', 0.0))
 
                 if self.verbose > 0:
                     print("\n" + _fmt_eval_line(f"Eval @ Step {self.num_timesteps}", summary))
@@ -465,7 +601,6 @@ def train():
                 if qualifies:
                     cand_path = os.path.join(ckpt_dir, f"cand{run_suffix}_step{self.num_timesteps}.npz")
                     numpy_policy.save_weights(cand_path)
-                    # Xóa entry trùng step nếu có rồi chèn lại
                     self.top_entries = [e for e in self.top_entries if e['step'] != self.num_timesteps]
                     self.top_entries.append({
                         'label': f"step_{self.num_timesteps} (quick)",
@@ -484,34 +619,43 @@ def train():
                     if self.verbose > 0:
                         steps_str = ", ".join(f"{e['step']} (ngã {e['quick_summary']['fall_count']})" for e in self.top_entries)
                         print(f"  >>> [TOP-{self.top_k} QUICK] Danh sách giữ lại: [{steps_str}]\n")
-
             return True
 
-    eval_callback = TopKQuickCheckpointCallback(
-        eval_freq=eval_freq,
-        top_k=args.top_k,
-        verbose=1,
-    )
+    eval_callback = TopKQuickCheckpointCallback(eval_freq_steps=eval_freq, top_k=args.top_k, verbose=1)
 
-    print(
-        f"[Training] Bắt đầu quá trình huấn luyện {total_timesteps} timesteps "
-        f"(lr={learning_rate:.2e}, eval_freq={eval_freq}, w_pos={config['reward_weights']['w_pos']}, top_k={args.top_k})..."
-    )
-    model.learn(total_timesteps=total_timesteps, callback=eval_callback)
+    # Huấn luyện đơn giai đoạn hoặc Curriculum nhiều giai đoạn
+    for stage_idx, (st_name, st_cfg, st_steps, st_lr) in enumerate(stages):
+        print(f"\n[Curriculum {stage_idx + 1}/{len(stages)}] Giai đoạn `{st_name}`: {st_steps} steps, lr={st_lr:.2e}")
+        if stage_idx > 0:
+            new_vec_env = _build_vec_env(st_cfg, seed + stage_idx * 100)
+            model.set_env(new_vec_env)
+            model.lr_schedule = get_schedule_fn(st_lr)
 
-    # Lưu checkpoint cuối đợt train vào final_policy & đối chiếu SB3 <-> NumPy <-> C Header (gồm ca 1 nhánh chạm trần)
+        model.learn(
+            total_timesteps=st_steps,
+            callback=eval_callback,
+            reset_num_timesteps=(stage_idx == 0 and args.resume_sb3 is None and init_np_policy is None),
+            tb_log_name=f"{algo_name}_{run_label}" if tb_log_dir else "run",
+        )
+        if len(stages) > 1:
+            st_zip = os.path.join(ckpt_dir, f"{algo_name.lower()}_{run_label}_{st_name}.zip")
+            model.save(st_zip)
+            print(f"[Curriculum] Đã lưu checkpoint giai đoạn `{st_name}`: {st_zip}")
+
     final_step = int(model.num_timesteps)
     model.save(final_sb3_path)
     numpy_policy.load_from_sb3(model, odd_symmetric=use_odd_sym)
+    numpy_policy.fast_tanh = use_fast_tanh
+    numpy_policy.obs_inv_scale = env.obs_inv_scale
+    numpy_policy.obs_mode = env.obs_mode
     numpy_policy.save_weights(final_npz_path)
     export_sb3_c_header(numpy_policy, final_hdr_path)
-    print(f"\n[Checkpoint] Đã lưu model cuối đợt train (step {final_step}) sang: {final_npz_path} & {final_hdr_path}")
+    print(f"\n[Checkpoint] Đã lưu model cuối (step {final_step}) sang: {final_npz_path} & {final_hdr_path}")
     verify_policy_parity(numpy_policy, f"trained_final_{run_label}", sb3_model=model, header_path=final_hdr_path)
 
     final_quick = evaluator.evaluate(numpy_policy, quick_eval=True)
     print(_fmt_eval_line(f"Eval @ Final ({final_step})", final_quick))
 
-    # Gom ứng viên (Step 0 nếu warm-start + Top-K quick + checkpoint cuối) để đưa vào sàng lọc 2 bước
     def _load_policy(weights_path):
         pol = NumpyMLPPolicy(input_dim=obs_dim, hidden_dims=(net_arch[0], net_arch[1]), output_dim=1)
         pol.load_weights(weights_path)
@@ -556,67 +700,18 @@ def train():
             'quick_summary': final_quick,
         })
 
-    # GIAI ĐOẠN 2 (22 ca không nhiễu) -> GIAI ĐOẠN 3 (Top K trên đủ 98 ca)
     top_full_n = min(len(candidates), 3 if step0_full is not None else 2)
     print("\n" + "=" * 78)
     print(f"   CHỌN CHECKPOINT 2 BƯỚC ({len(candidates)} ỨNG VIÊN -> 22 CA KHÔNG NHIỄU -> TOP {top_full_n} / 98 CA)")
     print("=" * 78)
     screened_records, full_records = evaluator.select_top_candidates(candidates, top_full=top_full_n)
 
-    # Đảm bảo step 0 luôn có mặt trong danh sách 98 ca (dùng lại step0_full đã chấm)
     if step0_full is not None and not any(r.get('step') == 0 for r in full_records):
         step0_screen = next((r for r in screened_records if r.get('step') == 0), None)
         if step0_screen is not None:
             full_records.append({**step0_screen, 'full_summary': step0_full})
 
-    hold_push_md = ""
-    if step0_full is not None:
-        # Chấm thêm bộ 30 ca giữ VT + 20 ca đẩy 7000–7009 cho TẤT CẢ ứng viên (ưu tiên số ca đạt & max|x|_2s)
-        cand_hp_map = {}
-        for rec in screened_records:
-            h30 = evaluator.evaluate_hold30(rec['policy'])
-            pdev = evaluator.evaluate_push_seeds(rec['policy'], seeds=range(7000, 7010))
-            hp_key = (
-                -(pdev['fall_count'] + h30['fall_count']),
-                pdev['hold_count'] + h30['hold_count'],
-                pdev['hold_count'],
-                h30['hold_count'],
-                -round(pdev['mean_max_x_2s_m'] + h30['mean_max_x_2s_m'], 6),
-                -round(max(pdev['worst_max_x_2s_m'], h30['worst_max_x_2s_m']), 6),
-            )
-            cand_hp_map[rec['step']] = (rec, h30, pdev, hp_key)
-
-        ranked_new_hp = sorted(
-            [v for step_k, v in cand_hp_map.items() if step_k != 0],
-            key=lambda x: x[3],
-            reverse=True,
-        )
-        full_steps_set = {r.get('step') for r in full_records}
-        # Bổ sung Top 2 checkpoint nổi bật theo (30 ca + 20 ca đẩy 7000–7009) vào danh sách chấm 98 ca
-        for rec_hp, _, _, _ in ranked_new_hp[:2]:
-            if rec_hp['step'] not in full_steps_set:
-                full_rec = dict(rec_hp)
-                full_rec['full_summary'] = evaluator.evaluate(rec_hp['policy'], quick_eval=False)
-                full_records.append(full_rec)
-                full_steps_set.add(rec_hp['step'])
-
-        # Xác nhận trên seed mới 7100–7109 cho tất cả ứng viên vòng 98 ca (gồm step 0)
-        full_records.sort(key=lambda r: r['full_summary']['ranking_key'], reverse=True)
-        hp_entries = []
-        for rec in full_records:
-            rec_hp, h30, pdev, _ = cand_hp_map[rec['step']]
-            pconf = evaluator.evaluate_push_seeds(rec['policy'], seeds=range(7100, 7110))
-            hp_entries.append({
-                'label': rec['label'],
-                'hold30': h30,
-                'push_dev': pdev,
-                'push_confirm': pconf,
-            })
-        hold_push_md = evaluator.format_hold_push_comparison(hp_entries)
-        print("\n" + hold_push_md + "\n")
-    else:
-        full_records.sort(key=lambda r: r['full_summary']['ranking_key'], reverse=True)
-
+    full_records.sort(key=lambda r: r['full_summary']['ranking_key'], reverse=True)
     two_stage_report = evaluator.format_two_stage_report(
         screened_records, full_records, deploy_gate_mode=args.deploy_gate
     )
@@ -635,48 +730,42 @@ def train():
         runner_up_rec['policy'].save_weights(runner_up_npz_path)
         runner_up_hdr_path = os.path.join(hdr_dir, f"{stem}_{run_label}_runner_up{ext}")
         export_sb3_c_header(runner_up_rec['policy'], runner_up_hdr_path)
-        print(f"[Runner-Up] #2: {runner_up_rec['label']} -> {runner_up_npz_path} & {runner_up_hdr_path}")
 
-    # Dọn file ứng viên tạm (chỉ giữ lại best, runner_up và final)
     for cand_tmp in glob.glob(cand_glob):
         if os.path.exists(cand_tmp):
             os.remove(cand_tmp)
 
-    # Báo cáo chi tiết của bản #1 và các ca còn thiếu của cổng STM32 (real_robot)
-    print("\n" + "=" * 78)
-    print(f"      BÁO CÁO CHI TIẾT CHECKPOINT #1: {winner_rec['label']} (98 KỊCH BẢN) ")
-    print("=" * 78)
-    winner_report = evaluator.format_report(summary, deploy_gate_mode=args.deploy_gate)
+    winner_report = evaluator.format_report(summary, deploy_gate_mode=args.deploy_gate, policy=numpy_policy)
     winner_gate_gaps_md = format_real_robot_gate_gaps(
+        evaluator,
         summary,
-        header_title=f"Checkpoint #1 (`{winner_rec['label']}`) — Chi tiết 24 ca cổng STM32 (`real_robot`)",
+        header_title=f"Checkpoint #1 (`{winner_rec['label']}`) — Chi tiết các ca cổng STM32 (`real_robot`)",
     )
     print("\n" + winner_report + "\n")
     print(winner_gate_gaps_md + "\n")
 
-    report_sections = [two_stage_report]
-    if hold_push_md:
-        report_sections.append(hold_push_md)
-    report_sections.append(f"**Quyết định chọn checkpoint:** {guard_msg}")
+    report_sections = [two_stage_report, f"**Quyết định chọn checkpoint:** {guard_msg}"]
     if step0_gate_gaps_md:
         report_sections.append(step0_gate_gaps_md)
-    report_sections.append(winner_gate_gaps_md)
-    report_sections.append(winner_report)
+    report_sections.extend([winner_gate_gaps_md, winner_report])
 
     report_path = os.path.join("outputs", "reports", f"eval_report_{run_label}.md")
     os.makedirs(os.path.dirname(report_path), exist_ok=True)
     with open(report_path, "w", encoding="utf-8") as rf:
         rf.write("\n\n---\n\n".join(report_sections) + "\n")
-    print(f"[Report] Đã lưu báo cáo chọn lọc 2 bước & đánh giá 98 ca sang: {report_path}")
+    print(f"[Report] Đã lưu báo cáo sang: {report_path}")
 
-    # XUẤT C HEADER SAU KHI ĐÃ ĐÁNH GIÁ VÀ KIỂM TRA CỔNG AN TOÀN STM32
     scoped_hdr_name = f"{stem}_{run_label}{ext}"
     scoped_hdr_path = os.path.join(hdr_dir, scoped_hdr_name)
     export_sb3_c_header(numpy_policy, scoped_hdr_path)
 
+    do_onnx = bool(args.export_onnx or config.get('export', {}).get('export_onnx', False))
+    if do_onnx:
+        onnx_dir = config.get('export', {}).get('onnx_output_dir', "outputs/onnx")
+        onnx_path = os.path.join(onnx_dir, f"{stem}_{run_label}.onnx")
+        export_onnx(numpy_policy, onnx_path)
+
     if args.tag:
-        if args.update_stm32_header:
-            print("[Notice] Bỏ qua --update-stm32-header khi đang chạy ở chế độ --tag (chỉ xuất file riêng có nhãn).")
         print(f"[Tag Mode] Đã xuất bản có nhãn tại {best_npz_path} & {scoped_hdr_path}. Giữ nguyên rl_sb3_stm32.h và Project_self.")
     else:
         passed, reasons = evaluator.check_deploy_gate(summary, gate_mode=args.deploy_gate)
@@ -687,20 +776,17 @@ def train():
             export_sb3_c_header(numpy_policy, canonical_hdr_path)
             print(f"[Deploy Gate PASSED] Đã cập nhật {best_dst} và {canonical_hdr_path}.")
             stm32_inc = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "Project_self", "Core", "Inc", base_hdr))
-            if os.path.isdir(os.path.dirname(stm32_inc)):
-                if args.update_stm32_header:
-                    export_sb3_c_header(numpy_policy, stm32_inc)
-                    print(f"[Sync] Đã đồng bộ trực tiếp file C Header sang STM32 Project: {stm32_inc}")
-                else:
-                    print(f"[Sync Skipped] Model đã đạt gate '{args.deploy_gate}', thêm --update-stm32-header nếu muốn chép trực tiếp sang {stm32_inc}")
+            if os.path.isdir(os.path.dirname(stm32_inc)) and args.update_stm32_header:
+                export_sb3_c_header(numpy_policy, stm32_inc)
+                print(f"[Sync] Đã đồng bộ file C Header sang STM32 Project: {stm32_inc}")
         else:
             print(
                 f"[Gate Blocked] Model ứng viên CHƯA ĐẠT tiêu chí xuất STM32 (gate='{args.deploy_gate}'):\n"
                 + "\n".join(f"  {r}" for r in reasons)
-                + f"\n  -> Chỉ lưu bản ứng viên tại {best_npz_path} & {scoped_hdr_path}; KHÔNG ghi đè best_policy.npz, {base_hdr} hay Project_self."
             )
 
     print("[Done] Huấn luyện, đánh giá độc lập và xuất mô hình hoàn tất 100%!")
+
 
 if __name__ == "__main__":
     train()

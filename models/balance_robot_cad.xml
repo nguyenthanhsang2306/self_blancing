@@ -1,0 +1,52 @@
+<mujoco model="self_balancing_robot_cad">
+  <compiler angle="radian" coordinate="local" inertiafromgeom="false"/>
+  <option timestep="0.001" gravity="0 0 -9.81" integrator="RK4"/>
+
+  <default>
+    <joint damping="0.002"/>
+    <geom friction="1.0 0.005 0.0001" condim="3"/>
+  </default>
+
+  <asset>
+    <texture type="2d" name="grid" builtin="checker" rgb1="0.18 0.20 0.24" rgb2="0.24 0.27 0.32" width="512" height="512"/>
+    <material name="floor_mat" texture="grid" texrepeat="12 12" reflectance="0.15"/>
+    <material name="chassis_mat" rgba="0.15 0.45 0.80 0.9"/>
+    <material name="wheel_mat" rgba="0.12 0.12 0.14 1.0"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 2.5" dir="0 0 -1" diffuse="0.9 0.9 0.9"/>
+    <geom name="floor" type="plane" size="5 5 0.1" material="floor_mat"/>
+
+    <!-- Khung xe 2 bánh từ CAD Khung_Frame.step: M = 0.35 kg, l_com = 0.0329 m, J_com = 0.00070 kg*m^2 -->
+    <body name="chassis" pos="0 0 0.022">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0.0329" mass="0.350" diaginertia="0.00070 0.00070 0.00045"/>
+
+      <!-- Tầng dưới + pin 2x18650 -->
+      <geom name="lower_plate" type="box" pos="0 0 0.005" size="0.043 0.060 0.002" material="chassis_mat"/>
+      <!-- Tầng trên (Nucleo-L476RG + Breadboard) -->
+      <geom name="upper_plate" type="box" pos="0 0 0.080" size="0.043 0.060 0.002" material="chassis_mat"/>
+      <geom name="battery_pack" type="box" pos="0 0 0.012" size="0.018 0.036 0.009" rgba="0.1 0.6 0.3 1"/>
+
+      <!-- Bánh trái (r = 0.022 m, vệt bánh W = 0.150 m -> y = +0.075 m) -->
+      <body name="left_wheel" pos="0 0.075 0">
+        <joint name="left_wheel_joint" type="hinge" axis="0 1 0" damping="0.0005"/>
+        <inertial pos="0 0 0" mass="0.030" diaginertia="0.00001 0.000015 0.00001"/>
+        <geom name="left_wheel_geom" type="cylinder" quat="0.7071 0.7071 0 0" size="0.022 0.008" material="wheel_mat"/>
+      </body>
+
+      <!-- Bánh phải (y = -0.075 m) -->
+      <body name="right_wheel" pos="0 -0.075 0">
+        <joint name="right_wheel_joint" type="hinge" axis="0 1 0" damping="0.0005"/>
+        <inertial pos="0 0 0" mass="0.030" diaginertia="0.00001 0.000015 0.00001"/>
+        <geom name="right_wheel_geom" type="cylinder" quat="0.7071 0.7071 0 0" size="0.022 0.008" material="wheel_mat"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="left_motor" joint="left_wheel_joint" gear="1" ctrllimited="true" ctrlrange="-0.35 0.35"/>
+    <motor name="right_motor" joint="right_wheel_joint" gear="1" ctrllimited="true" ctrlrange="-0.35 0.35"/>
+  </actuator>
+</mujoco>
