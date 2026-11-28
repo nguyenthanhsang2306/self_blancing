@@ -23,7 +23,7 @@
 
 /* --- Fixed Observation Inverse Scale (1 / obs_scale) --- */
 static const float RL_SB3_OBS_INV_SCALE[6] = {
-    2.8571429f, 0.2000000f, 2.0000000f, 2.5000000f, 1.0000000f, 1.0000000f
+    2.8571429f, 0.2000000f, 4.0000000f, 2.5000000f, 1.0000000f, 1.0000000f
 };
 
 /* --- Layer 1: Input (6) -> Hidden 1 (32) --- */

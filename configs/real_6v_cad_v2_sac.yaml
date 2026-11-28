@@ -1,7 +1,7 @@
 # ==============================================================================
-# CONFIGURATION v2.1 (SAC ANTI-CHATTER): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80)
+# CONFIGURATION v2.2 (SAC ANTI-CHATTER): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80)
 # Đồng bộ 100% vật lý, DR, baseline PID và bộ đánh giá 98 ca với real_6v_cad_v2.yaml,
-# tăng phạt action smoothness/jerk & hạ target_entropy để triệt rung PWM 8–10 Hz của SAC.
+# cân bằng phạt action smoothness/jerk & giữ vị trí chặt (obs_scale[2]=0.25, w_pos=10.0).
 # ==============================================================================
 
 system:
@@ -46,13 +46,13 @@ robot_physics:
 
 gym_env:
   obs_mode: "6d"
-  obs_scale: [0.35, 5.0, 0.50, 0.40, 1.0, 1.0]
+  obs_scale: [0.35, 5.0, 0.25, 0.40, 1.0, 1.0]
   action_mode: "continuous"
   max_episode_steps: 1600
   fall_angle_deg: 15.0
   position_limit_m: 1.0
   target_position: 0.0
-  recenter_init_prob: 0.25
+  recenter_init_prob: 0.35
   init_theta_max_deg: 5.2
   kick_prob: 0.45
   kick_force_range: [0.25, 0.75]
@@ -77,17 +77,17 @@ domain_randomization:
 reward_weights:
   reward_mode: "smooth"
   r_alive: 1.0
-  r_hold_bonus: 0.05
+  r_hold_bonus: 0.25
   sigma_theta_deg: 4.0
-  sigma_pos_m: 0.10
+  sigma_pos_m: 0.035
   w_theta: 28.0
   w_dtheta: 1.60
-  w_pos: 0.60
-  w_vel: 1.80
-  w_action: 0.050
-  w_action_diff: 8.00           # Phạt mạnh rung 8–10 Hz của SAC off-policy
-  w_action_jerk: 6.00
-  w_pwm_diff: 4.00
+  w_pos: 10.0
+  w_vel: 2.00
+  w_action: 0.030
+  w_action_diff: 4.50           # Cân bằng triệt rung 8–10 Hz mà không bó cứng quá mức
+  w_action_jerk: 3.00
+  w_pwm_diff: 2.00
   fall_penalty: 100.0
 
 rl_training:
@@ -107,7 +107,7 @@ rl_training:
   train_freq: 1
   gradient_steps: 1
   ent_coef: "auto"
-  target_entropy: -1.5          # Giảm nhiễu khám phá dư thừa ở cuối giai đoạn hội tụ
+  target_entropy: "auto"
   eval_freq: 25000
 
 curriculum:
@@ -130,7 +130,7 @@ curriculum:
     env_overrides:
       gym_env:
         init_theta_max_deg: 4.5
-        recenter_init_prob: 0.20
+        recenter_init_prob: 0.30
         kick_prob: 0.35
         kick_force_range: [0.20, 0.55]
       domain_randomization:
