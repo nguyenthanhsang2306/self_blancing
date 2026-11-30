@@ -1,12 +1,12 @@
 # ==============================================================================
 # CONFIGURATION v3.0: PPO 7D_INT (Position Integral) + 30/11 HARDWARE CALIBRATION
-# Cập nhật theo số đo thực nghiệm ngày 30/11/2026 (TONG_HOP_CONG_VIEC.md Mục 19):
-#   - Ma sát tĩnh chạm đất: ~171-184 PWM | Ma sát động: ~52 PWM
-#   - Back-EMF: ~31.4 PWM/(cm/s) -> 18.0 V/(m/s) @ 6.0V (Km=0.28, Vbat=6.0)
+# Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
+# PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
+#   - Ma sát tĩnh chạm đất: ~167-184 PWM | Ma sát động: ~52 PWM (Stribeck bước rõ)
+#   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
+#   - Động lực học hiệu chỉnh: Km=0.37, J=0.00060, motor_tau_s=0.006, latency_steps=3
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
-#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50
-#   - LƯU Ý: deadband=105.0 & deadband_ramp=90 là giá trị tạm trước khi chốt từ
-#     3 lượt LOG 2 (DEAD 85 / 105 / 135, BEMF 0) qua scripts/calibrate_sim_from_log.py
+#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
 #   - Kiến trúc v3: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
@@ -22,23 +22,23 @@ robot_physics:
   m: 0.030
   l: 0.0329
   r: 0.022
-  J: 0.00070
+  J: 0.00060
   b: 0.050
-  Km: 0.28
+  Km: 0.37
   V_bat: 6.0
   use_wheel_reaction_torque: true
-  smooth_stribeck: true
+  smooth_stribeck: false
   back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
-  deadband: 105.0               # Tạm giữa 85..135; sẽ chốt sau khi chạy LOG 2 A/D/C
+  deadband: 105.0               # Trung điểm mượt giữa 85..130; kiểm chứng với 07:30/07:52/09:29
   deadband_ramp: 90             # MOTOR_DEADBAND_RAMP = 90 trong Firmware Phase 2
-  static_deadband_left: 180.0   # Đo thực tế 30/11: 171-184 PWM khi bánh chạm đất
+  static_deadband_left: 180.0   # Đo thực tế 30/11: 167-184 PWM khi bánh chạm đất
   static_deadband_right: 172.0
   kinetic_deadband_left: 55.0   # Đo thực tế 30/11: ma sát động ~52 PWM
   kinetic_deadband_right: 50.0
   stiction_vel_mps: 0.008
   left_motor_gain: 0.91
   right_motor_gain: 1.09
-  motor_tau_s: 0.012            # Trễ điện cơ motor bậc 1 (~12 ms)
+  motor_tau_s: 0.006            # Trễ điện cơ motor bậc 1 (~6 ms, khớp đỉnh 11.4–12.3 Hz)
   gear_backlash_deg: 2.0        # Độ rơ hộp số N20 ~2°
   action_lpf_alpha: 0.60
   gyro_lpf_alpha: 0.55          # GYRO_LPF_ALPHA = 0.55f trên ICM-20602
@@ -48,7 +48,7 @@ robot_physics:
   vel_filter_n: 24.0            # Đồng bộ VEL_FILTER_N = 24 trong Firmware Phase 2
   Ts: 0.005
   max_pwm: 999.0
-  latency_steps: 2              # Trễ danh định 10 ms (2 chu kỳ)
+  latency_steps: 3              # Trễ danh định 15 ms (khớp tương quan 10–20 ms trên log 100 Hz)
   emf_ff_pwm_per_mps: 0.0       # Giữ 0 (firmware Phase 2 mặc định BEMF = 0)
 
 gym_env:
@@ -70,13 +70,13 @@ domain_randomization:
   enabled: true
   mass_range: [0.32, 0.39]
   com_height_range: [0.030, 0.036]
-  inertia_scale_range: [0.85, 1.15]
+  inertia_scale_range: [0.80, 1.25]
   slope_range_deg: [-1.0, 1.0]         # Nới rộng vì 7D_int đã có tích phân tự bù dốc
   zero_offset_range_deg: [-2.0, 2.0]   # Phủ trọn lệch ZERO thực tế (4.3°..6.8°) khi tháo/lắp pin
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
-  latency_steps_range: [1, 6]          # Ngẫu nhiên hóa trễ 5–30 ms
-  motor_tau_range: [0.008, 0.020]
+  latency_steps_range: [1, 5]          # Ngẫu nhiên hóa trễ 5–25 ms
+  motor_tau_range: [0.004, 0.015]
   back_emf_scale_range: [0.85, 1.15]
   deadband_phys_scale_range: [0.85, 1.15]
   imu_noise_std_deg: 0.08
@@ -162,7 +162,7 @@ baseline_pid:
   pos_int_limit_deg: 3.2
   pos_int_freeze_deg: 3.5
   tref_lpf_alpha: 0.50
-  use_com_state: true
+  use_com_state: false
   com_height_m: 0.0329
 
 evaluation:

@@ -349,7 +349,7 @@ def summarize_trace(t_s, ang_deg, rate_dps, pwm, x_cm, v_cms, tref_deg, fs, zero
     }
 
 
-def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_deg=0.5, kick_n=0.0):
+def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_deg=0.5, kick_n=0.0, warmup_s=12.0):
     cfg = copy.deepcopy(base_cfg)
     phys = cfg.setdefault("robot_physics", {})
     bpid = cfg.setdefault("baseline_pid", {})
@@ -361,6 +361,7 @@ def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_de
     if "max_pwm" in log_cfg:
         phys["max_pwm"] = float(log_cfg["max_pwm"])
     phys["emf_ff_pwm_per_mps"] = float(log_cfg.get("bemf_ff", 0.0)) * 100.0
+    phys["action_lpf_alpha"] = 1.0
     phys["ppo_boost"] = 1.0
 
     for k in (
@@ -387,7 +388,7 @@ def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_de
         max_pwm=env.max_pwm,
         ppo_boost=1.0,
         obs_inv_scale=env.obs_inv_scale,
-        use_com_state=bool(bpid.get("use_com_state", True)),
+        use_com_state=bool(bpid.get("use_com_state", False)),
         com_height_m=float(bpid.get("com_height_m", env.l_nom)),
         kp2_thresh_deg=float(bpid.get("kp2_thresh_deg", 2.0)),
         kp2_mult=float(bpid.get("kp2_mult", 2.0)),
@@ -402,23 +403,25 @@ def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_de
         "fixed_physics": True,
     })
 
-    steps = max(20, int(round(duration_s / env.Ts)))
+    warm_steps = max(0, int(round(float(warmup_s) / env.Ts)))
+    eval_steps = max(20, int(round(duration_s / env.Ts)))
     t_arr, ang_arr, rate_arr, pwm_arr, x_arr, v_arr, tref_arr = [], [], [], [], [], [], []
     zero_nom = float(log_cfg.get("zero_deg", 5.20))
 
-    for i in range(steps):
-        t = i * env.Ts
-        dist = float(kick_n) if (kick_n != 0.0 and 5.0 <= t <= 5.10) else 0.0
+    for i in range(warm_steps + eval_steps):
+        t_eval = (i - warm_steps) * env.Ts
+        dist = float(kick_n) if (kick_n != 0.0 and 5.0 <= t_eval <= 5.10) else 0.0
         act = pid.forward(obs)
         obs, _, terminated, _, info = env.step(act, disturbance=dist)
 
-        t_arr.append(t)
-        ang_arr.append(info["theta_deg"] + zero_nom)
-        rate_arr.append(info["dtheta_dps"])
-        pwm_arr.append(float(info["applied_pwm"]))
-        x_arr.append(info["x_pos"] * 100.0)
-        v_arr.append(info["v_vel"] * 100.0)
-        tref_arr.append(pid.theta_ref_filt)
+        if i >= warm_steps:
+            t_arr.append(t_eval)
+            ang_arr.append(info["theta_deg"] + zero_nom)
+            rate_arr.append(math.degrees(float(obs[1] / env.obs_inv_scale[1])))
+            pwm_arr.append(float(info["applied_pwm"]))
+            x_arr.append(info["x_pos"] * 100.0)
+            v_arr.append(info["v_vel"] * 100.0)
+            tref_arr.append(pid.theta_ref_filt)
         if terminated:
             break
 
@@ -430,7 +433,7 @@ def run_sim_replay(base_cfg, log_cfg, duration_s, zero_offset_deg, init_theta_de
         "x": np.asarray(x_arr),
         "v": np.asarray(v_arr),
         "tref": np.asarray(tref_arr),
-        "fallen": len(t_arr) < steps,
+        "fallen": len(t_arr) < eval_steps,
         "env": env,
     }
 
@@ -561,12 +564,16 @@ def main():
     parser.add_argument("--zero-offset", type=float, default=None, help="Override zero_offset_deg for sim replay")
     parser.add_argument("--kick", type=float, default=0.0, help="Optional kick force (N) at t=5.0s in sim replay")
     parser.add_argument("--duration", type=float, default=None, help="Override sim duration (s)")
+    parser.add_argument("--warmup", type=float, default=12.0, help="Warmup duration (s) before collecting steady-state sim metrics")
     parser.add_argument("--plot-out", type=str, default=None, help="Save Real vs Sim comparison PNG")
     args = parser.parse_args()
 
     if not os.path.exists(args.log):
         sys.exit(f"[Error] Không tìm thấy file log: {args.log}")
-    cfg_path = args.config if os.path.isabs(args.config) else os.path.join(WORKSPACE_DIR, args.config)
+    if os.path.isabs(args.config) or os.path.exists(args.config):
+        cfg_path = os.path.abspath(args.config)
+    else:
+        cfg_path = os.path.join(WORKSPACE_DIR, args.config)
     if not os.path.exists(cfg_path):
         sys.exit(f"[Error] Không tìm thấy file config: {cfg_path}")
 
@@ -654,7 +661,10 @@ def main():
     sim_dur = float(args.duration) if args.duration is not None else max(10.0, min(60.0, real_cmp["duration_s"]))
     z_off = float(args.zero_offset) if args.zero_offset is not None else real_cmp["zero_offset_deg"]
 
-    sim = run_sim_replay(base_cfg, log_cfg, sim_dur, zero_offset_deg=z_off, init_theta_deg=0.5, kick_n=args.kick)
+    sim = run_sim_replay(
+        base_cfg, log_cfg, sim_dur, zero_offset_deg=z_off, init_theta_deg=0.5,
+        kick_n=args.kick, warmup_s=args.warmup,
+    )
     stride = max(1, step_n)
     sim_ds_m = summarize_trace(
         sim["t"][::stride],
