@@ -1,14 +1,15 @@
 # ==============================================================================
-# CONFIGURATION v3.1: PPO 7D_INT (Position Integral) + 30/11 HARDWARE CALIBRATION
+# CONFIGURATION v3.2: PPO 7D_INT (Position Integral) + 30/11 HARDWARE CALIBRATION
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
 #   - Ma sát tĩnh chạm đất: ~167-184 PWM | Ma sát động: ~52 PWM (Stribeck mượt liên tục)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
-#   - Động lực học v3.1: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Phạt mượt cân bằng (3.0/2.0/2.5), pos_int_limit_ms=0.80, obs_scale[4]=0.20, batch_size=128, LR Stage-3 1.2e-4->2e-5
+#   - Động lực học v3.2: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
+#   - Mục tiêu v3.2: PWM sạch hơn, triệt đỉnh HF ở trễ 20 ms (DR trễ [2,4] Stage 3),
+#     Kx ~ 20-24, Ki_x ~ 4.5-5.5, Kd_eff ~ 5.0-5.8, kiểm thử mở rộng 202 kịch bản độc lập
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
 #     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
-#   - Kiến trúc v3.1: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
+#   - Kiến trúc v3.2: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
 
@@ -54,7 +55,7 @@ robot_physics:
 
 gym_env:
   obs_mode: "7d_int"            # [theta, dtheta, x, v, pos_int, prev_action, prev_action2]
-  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.20, 1.0, 1.0]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.25, 1.0, 1.0]
   pos_int_limit_ms: 0.80        # Anti-windup giới hạn |∫x dt| <= 0.80 m*s (đủ bù ZERO ±1.5°)
   pos_int_freeze_deg: 3.5       # Đóng băng tích phân khi |theta| > 3.5° (tránh windup khi bị đẩy)
   action_mode: "continuous"
@@ -76,7 +77,7 @@ domain_randomization:
   zero_offset_range_deg: [-1.40, 1.40] # Phủ lệch ZERO thực tế (4.3°..5.6° / ±1.28°) khi tháo/lắp pin
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
-  latency_steps_range: [1, 4]          # Ngẫu nhiên hóa trễ 5–20 ms khi train (stress test vẫn đo 10–30 ms)
+  latency_steps_range: [2, 4]          # Phủ đều 10 / 15 / 20 ms ở Stage 3 để dập cộng hưởng 20 ms
   motor_tau_range: [0.005, 0.015]
   back_emf_scale_range: [0.85, 1.15]
   deadband_phys_scale_range: [0.85, 1.15]
@@ -91,13 +92,13 @@ reward_weights:
   sigma_theta_deg: 4.0
   sigma_pos_m: 0.035
   w_theta: 32.0
-  w_dtheta: 1.60
-  w_pos: 6.0
+  w_dtheta: 1.35
+  w_pos: 4.2
   w_vel: 2.00
-  w_action: 0.02
-  w_action_diff: 3.00
-  w_action_jerk: 2.00
-  w_pwm_diff: 2.50
+  w_action: 0.025
+  w_action_diff: 4.00
+  w_action_jerk: 3.00
+  w_pwm_diff: 4.00
   near_origin_vel_max: 0.0
   near_origin_pos_m: 0.04
   near_origin_theta_deg: 1.5
@@ -146,7 +147,7 @@ curriculum:
       domain_randomization:
         slope_range_deg: [-0.30, 0.30]
         zero_offset_range_deg: [-0.80, 0.80]
-        latency_steps_range: [1, 3]
+        latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
     timesteps: 600000
     learning_rate: 0.00012
@@ -179,6 +180,7 @@ evaluation:
   hold_angle_deg: 1.0
   hold_pos_m: 0.020
   quick_zero_offsets_deg: [-1.0, 1.0]
+  extended_stress: true
   stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
   stress_zero_offsets_deg: [-1.5, -1.0, 1.0, 1.5]
   max_kd_dps: 12.0

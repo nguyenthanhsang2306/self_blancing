@@ -81,6 +81,7 @@ def run_inference():
     parser.add_argument("--kick", type=float, default=0.0, help="External disturbance force in Newtons (default: 0.0)")
     parser.add_argument("--angle", type=float, default=None, help="Specific initial pitch angle in degrees")
     parser.add_argument("--zero-offset", type=float, default=0.0, help="Artificial ZERO calibration offset in degrees for single-run test")
+    parser.add_argument("--slope", type=float, default=0.0, help="Artificial floor slope angle in degrees for single-run test")
     parser.add_argument("--duration", type=float, default=10.0, help="Simulation duration in seconds (default: 10.0s)")
     parser.add_argument("--eval-matrix", action="store_true", help="Run full 98-scenario evaluation matrix")
     parser.add_argument("--symmetric", action="store_true", help="Force odd-symmetric inference")
@@ -222,16 +223,35 @@ def run_inference():
             export_onnx(policy, args.export_onnx)
 
     if args.eval_matrix:
+        n_ext = 22 if evaluator.extended_stress else 0
+        n_total_suite = (
+            (98 + len(evaluator.quick_zero_offsets_deg))
+            + (len(evaluator.stress_delays) * 2 + len(evaluator.stress_zero_offsets_deg))
+            + n_ext
+            + 30
+            + 40
+        )
         print("==============================================================================")
-        print("      CHẠY MA TRẬN ĐÁNH GIÁ ĐỘC LẬP TOÀN DIỆN (98 KỊCH BẢN + STRESS)        ")
+        print(f"   CHẠY MA TRẬN ĐÁNH GIÁ TOÀN DIỆN ({n_total_suite} KỊCH BẢN ĐỘC LẬP)            ")
         print("==============================================================================")
+        lbl = "Cascade_PID_Baseline" if args.baseline_pid else os.path.basename(ckpt_path)
         summary = evaluator.evaluate(policy, quick_eval=False)
         report = evaluator.format_report(summary, deploy_gate_mode=args.deploy_gate, policy=policy)
-        print("\n" + report + "\n")
+        hold30 = evaluator.evaluate_hold30(policy)
+        push_dev = evaluator.evaluate_push_seeds(policy, seeds=range(7000, 7010))
+        push_confirm = evaluator.evaluate_push_seeds(policy, seeds=range(7100, 7110))
+        hp_report = evaluator.format_hold_push_comparison([{
+            'label': lbl,
+            'hold30': hold30,
+            'push_dev': push_dev,
+            'push_confirm': push_confirm,
+        }])
+        full_report = report + "\n\n" + hp_report
+        print("\n" + full_report + "\n")
         if args.report_out:
             os.makedirs(os.path.dirname(os.path.abspath(args.report_out)), exist_ok=True)
             with open(args.report_out, "w", encoding="utf-8") as rf:
-                rf.write(report + "\n")
+                rf.write(full_report + "\n")
             print(f"[Report] Đã lưu báo cáo đánh giá sang: {args.report_out}")
         return
 
@@ -249,6 +269,8 @@ def run_inference():
         reset_opts['init_theta_deg'] = args.angle
     if abs(args.zero_offset) > 1e-9:
         reset_opts['zero_offset_deg'] = float(args.zero_offset)
+    if abs(args.slope) > 1e-9:
+        reset_opts['slope_deg'] = float(args.slope)
 
     obs, _ = env.reset(seed=42, options=reset_opts)
 

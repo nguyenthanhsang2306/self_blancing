@@ -349,18 +349,19 @@ class SelfBalancingGymEnv(gym.Env):
             else:
                 self.cur_latency_steps = self.base_latency_steps
         else:
-            self.M = self.M_nom
-            self.l = self.l_nom
-            self.J = self.J_nom
+            self.M = float(options.get('mass_kg', self.M_nom))
+            self.l = float(options.get('com_height_m', self.l_nom))
+            self.J = self.J_nom * (self.M / self.M_nom)
             self.b = self.b_nom
             self.V_bat = float(options.get('v_bat', self.V_bat_nom))
             self.slope_rad = math.radians(float(options.get('slope_deg', 0.0)))
             self.back_emf_v_per_mps = self.back_emf_nom
-            self.motor_tau_s = self.motor_tau_nom
-            self.static_db_left = self.static_db_left_nom
-            self.static_db_right = self.static_db_right_nom
-            self.kinetic_db_left = self.kinetic_db_left_nom
-            self.kinetic_db_right = self.kinetic_db_right_nom
+            self.motor_tau_s = float(options.get('motor_tau_s', self.motor_tau_nom))
+            db_scale = float(options.get('deadband_phys_scale', 1.0))
+            self.static_db_left = self.static_db_left_nom * db_scale
+            self.static_db_right = self.static_db_right_nom * db_scale
+            self.kinetic_db_left = self.kinetic_db_left_nom * db_scale
+            self.kinetic_db_right = self.kinetic_db_right_nom * db_scale
             self.zero_offset_rad = math.radians(float(options.get('zero_offset_deg', 0.0)))
             self.gyro_bias_rad = 0.0
             self.cur_latency_steps = max(1, int(options.get('latency_steps', self.base_latency_steps)))

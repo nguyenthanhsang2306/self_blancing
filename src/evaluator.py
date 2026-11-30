@@ -79,6 +79,7 @@ class PolicyEvaluator:
         self.stress_delays = [int(d) for d in eval_cfg.get('stress_delays', [])]
         self.stress_zero_offsets_deg = [float(z) for z in eval_cfg.get('stress_zero_offsets_deg', [])]
         self.quick_zero_offsets_deg = [float(z) for z in eval_cfg.get('quick_zero_offsets_deg', [])]
+        self.extended_stress = bool(eval_cfg.get('extended_stress', False))
         self.max_kd_dps = eval_cfg.get('max_kd_dps', None)
         if self.max_kd_dps is not None:
             self.max_kd_dps = float(self.max_kd_dps)
@@ -120,6 +121,11 @@ class PolicyEvaluator:
         init_x_m=0.0,
         latency_steps=None,
         zero_offset_deg=None,
+        slope_deg=None,
+        mass_kg=None,
+        deadband_phys_scale=None,
+        second_kick_n=0.0,
+        second_kick_t=5.0,
     ):
         env = SelfBalancingGymEnv(self.config, seed=eval_seed)
         steps = int(duration / env.Ts)
@@ -137,6 +143,12 @@ class PolicyEvaluator:
             reset_opts['latency_steps'] = int(latency_steps)
         if zero_offset_deg is not None:
             reset_opts['zero_offset_deg'] = float(zero_offset_deg)
+        if slope_deg is not None:
+            reset_opts['slope_deg'] = float(slope_deg)
+        if mass_kg is not None:
+            reset_opts['mass_kg'] = float(mass_kg)
+        if deadband_phys_scale is not None:
+            reset_opts['deadband_phys_scale'] = float(deadband_phys_scale)
 
         obs, _ = env.reset(seed=eval_seed, options=reset_opts)
 
@@ -149,6 +161,8 @@ class PolicyEvaluator:
         for step_i in range(steps):
             t = step_i * env.Ts
             dist_force = kick_n if (2.0 <= t <= 2.10) else 0.0
+            if second_kick_n != 0.0 and (second_kick_t <= t <= second_kick_t + 0.10):
+                dist_force += second_kick_n
 
             if hasattr(policy, 'forward'):
                 action = policy.forward(obs)
@@ -446,6 +460,49 @@ class PolicyEvaluator:
         summary['runs'] = runs
         return summary
 
+    def evaluate_extended_stress(self, policy):
+        """
+        22 kịch bản kiểm chứng mở rộng sát thực tế:
+          - Dốc sàn (4 ca): ±1.0°, ±0.5° (12s)
+          - Lệch vị trí ban đầu Recenter (4 ca): ±10 cm, ±5 cm (10s)
+          - Đẩy kép liên tiếp t=2s & t=5s (4 ca): +0.5/-0.5, -0.5/+0.5, +0.5/+0.5, -0.5/-0.5 N
+          - Biến thiên phần cứng (6 ca): Khối lượng ±11%, Ma sát ±15%, Pin 5.4V/6.5V (kèm đẩy +0.4 N)
+          - Phối hợp khắc nghiệt (4 ca): ZERO ±1° + đẩy ±0.5N, ZERO +1° + dốc -0.5°, Trễ 20ms + đẩy +0.5N
+        """
+        specs = [
+            ("Dốc sàn -1.0°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, slope_deg=-1.0)),
+            ("Dốc sàn -0.5°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, slope_deg=-0.5)),
+            ("Dốc sàn +0.5°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, slope_deg=+0.5)),
+            ("Dốc sàn +1.0°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, slope_deg=+1.0)),
+            ("Recenter x=-10 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=10.0, init_x_m=-0.10)),
+            ("Recenter x=-5 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=10.0, init_x_m=-0.05)),
+            ("Recenter x=+5 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=10.0, init_x_m=+0.05)),
+            ("Recenter x=+10 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=10.0, init_x_m=+0.10)),
+            ("Đẩy kép (+0.5 / -0.5 N)", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=self.nominal_vbat, duration=10.0, second_kick_n=-0.5, second_kick_t=5.0)),
+            ("Đẩy kép (-0.5 / +0.5 N)", dict(init_theta_deg=0.0, kick_n=-0.5, vbat_v=self.nominal_vbat, duration=10.0, second_kick_n=+0.5, second_kick_t=5.0)),
+            ("Đẩy kép (+0.5 / +0.5 N)", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=self.nominal_vbat, duration=10.0, second_kick_n=+0.5, second_kick_t=5.0)),
+            ("Đẩy kép (-0.5 / -0.5 N)", dict(init_theta_deg=0.0, kick_n=-0.5, vbat_v=self.nominal_vbat, duration=10.0, second_kick_n=-0.5, second_kick_t=5.0)),
+            ("Mass 0.31 kg (-11%) +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=self.nominal_vbat, duration=10.0, mass_kg=0.31)),
+            ("Mass 0.39 kg (+11%) +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=self.nominal_vbat, duration=10.0, mass_kg=0.39)),
+            ("Ma sát 0.85x (-15%) +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=self.nominal_vbat, duration=10.0, deadband_phys_scale=0.85)),
+            ("Ma sát 1.15x (+15%) +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=self.nominal_vbat, duration=10.0, deadband_phys_scale=1.15)),
+            ("Pin yếu 5.4V +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=5.4, duration=10.0)),
+            ("Pin đầy 6.5V +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=6.5, duration=10.0)),
+            ("Combo ZERO +1.0° & Đẩy +0.5N", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=self.nominal_vbat, duration=12.0, zero_offset_deg=+1.0)),
+            ("Combo ZERO -1.0° & Đẩy -0.5N", dict(init_theta_deg=0.0, kick_n=-0.5, vbat_v=self.nominal_vbat, duration=12.0, zero_offset_deg=-1.0)),
+            ("Combo ZERO +1.0° & Dốc -0.5°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, zero_offset_deg=+1.0, slope_deg=-0.5)),
+            ("Combo Trễ 20ms & Đẩy +0.5N", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=self.nominal_vbat, duration=10.0, latency_steps=4)),
+        ]
+        runs = []
+        for idx, (label, kw) in enumerate(specs, start=1):
+            res = self.evaluate_single_run(policy, eval_seed=9000 + idx, **kw)
+            res['stress_label'] = label
+            runs.append(res)
+
+        summary = self._summarize_subset(runs)
+        summary['runs'] = runs
+        return summary
+
     def select_top_candidates(self, candidates, top_full=2):
         """Chọn checkpoint 2 bước: Sàng lọc 22 ca không nhiễu -> Chấm đủ 98 ca cho Top-K."""
         screened = []
@@ -670,6 +727,32 @@ class PolicyEvaluator:
                     f"| {sr['stress_label']} | {st} | {sr['max_deg']:.2f}° | "
                     f"{sr['final_x']*100:.2f} cm | {ht} | {sr['hf_pwm_rms']:.1f} |"
                 )
+            lines.append(
+                f"\n*Tổng kết Stress cơ bản:* Đạt **{stress['hold_count']}/{stress['total_runs']}**, "
+                f"Ngã **{stress['fall_count']}/{stress['total_runs']}**."
+            )
+
+        if policy is not None and self.extended_stress:
+            ext = self.evaluate_extended_stress(policy)
+            lines.append(
+                f"\n#### Kiểm Chứng Mở Rộng Thực Tế ({ext['total_runs']} ca: "
+                "Dốc sàn, Recenter, Đẩy kép, Biến thiên tải/ma sát/pin & Phối hợp)"
+            )
+            lines.append("| Kịch bản Mở rộng | Sống sót | Max Theta | Max X | Final X | Giữ VT | HF PWM (8–30 Hz) |")
+            lines.append("|:---|:---:|:---:|:---:|:---:|:---:|:---:|")
+            for er in ext['runs']:
+                st = f"{er['survive_time']:.1f}s" if not er['fallen'] else f"NGÃ ({er['survive_time']:.2f}s)"
+                ht = "ĐẠT" if er['position_held'] else "KHÔNG ĐẠT"
+                lines.append(
+                    f"| {er['stress_label']} | {st} | {er['max_deg']:.2f}° | "
+                    f"{er['max_x']*100:.1f} cm | {er['final_x']*100:.2f} cm | {ht} | {er['hf_pwm_rms']:.1f} |"
+                )
+            lines.append(
+                f"\n*Tổng kết {ext['total_runs']} ca mở rộng:* Ngã **{ext['fall_count']}/{ext['total_runs']}**, "
+                f"Giữ VT **{ext['hold_count']}/{ext['total_runs']}** ({ext['hold_rate_pct']:.1f}%), "
+                f"Final X TB **{ext['mean_final_x_m']*100:.2f} cm**, "
+                f"HF PWM TB **{ext['mean_hf_pwm_rms']:.1f}**."
+            )
 
         return "\n".join(lines)
 
