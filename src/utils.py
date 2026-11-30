@@ -373,17 +373,40 @@ def export_onnx(policy, output_path):
 
 
 def plot_simulation_trajectory(
-    t_arr, theta_arr, x_arr, pwm_arr, output_path, *, pwm_before_deadband=None, effective_pwm=None
+    t_arr,
+    theta_arr,
+    x_arr,
+    pwm_arr,
+    output_path,
+    *,
+    pwm_before_deadband=None,
+    effective_pwm=None,
+    title=None,
+    kick_windows=None,
+    hold_angle_deg=1.0,
+    hold_pos_m=0.02,
 ):
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+
+    if hold_angle_deg is not None and hold_angle_deg > 0:
+        ax1.axhspan(-hold_angle_deg, +hold_angle_deg, color='tab:blue', alpha=0.06)
+    if hold_pos_m is not None and hold_pos_m > 0:
+        ax2.axhspan(-hold_pos_m, +hold_pos_m, color='tab:green', alpha=0.06)
+
+    if kick_windows:
+        for idx, (t0, t1) in enumerate(kick_windows):
+            lbl = 'Disturbance kick' if idx == 0 else None
+            ax1.axvspan(t0, t1, color='tab:orange', alpha=0.18, label=lbl)
+            ax2.axvspan(t0, t1, color='tab:orange', alpha=0.18)
+            ax3.axvspan(t0, t1, color='tab:orange', alpha=0.18)
 
     ax1.plot(t_arr, theta_arr, 'b-', label='Pitch Angle θ (deg)', linewidth=1.8)
     ax1.axhline(0, color='k', linestyle='--', alpha=0.6)
     ax1.set_ylabel("Angle (deg)")
     ax1.grid(True, alpha=0.3)
     ax1.legend(loc='upper right')
-    ax1.set_title("Self-Balancing Robot: RL Sim-to-Real Response", fontsize=12, fontweight='bold')
+    ax1.set_title(title if title else "Self-Balancing Robot: RL Sim-to-Real Response", fontsize=12, fontweight='bold')
 
     ax2.plot(t_arr, x_arr, 'g-', label='Position x (m)', linewidth=1.8)
     ax2.axhline(0, color='k', linestyle='--', alpha=0.6)
@@ -406,3 +429,62 @@ def plot_simulation_trajectory(
     plt.savefig(output_path, dpi=200)
     plt.close()
     print(f"[Plot] Đã lưu đồ thị mô phỏng sang: {output_path}")
+
+
+def plot_controller_comparison(
+    panel_specs,
+    output_path,
+    main_title="PPO v3 (7d_int) vs Cascade PID — Sim-to-Real Comparison",
+):
+    """Vẽ đối chiếu 3 hàng x 2 cột giữa PPO v3 và Cascade PID trên 2 kịch bản khắc nghiệt."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    n_cols = len(panel_specs)
+    fig, axes = plt.subplots(3, n_cols, figsize=(14, 9), sharex='col')
+    if n_cols == 1:
+        axes = np.asarray(axes).reshape(3, 1)
+
+    for col, spec in enumerate(panel_specs):
+        ax1, ax2, ax3 = axes[0, col], axes[1, col], axes[2, col]
+        rl = spec['rl']
+        pid = spec['pid']
+        kick_windows = spec.get('kick_windows') or []
+
+        ax1.axhspan(-1.0, 1.0, color='tab:blue', alpha=0.06)
+        ax2.axhspan(-2.0, 2.0, color='tab:green', alpha=0.06)
+        for idx, (t0, t1) in enumerate(kick_windows):
+            lbl = 'Disturbance kick' if idx == 0 else None
+            ax1.axvspan(t0, t1, color='tab:orange', alpha=0.18, label=lbl)
+            ax2.axvspan(t0, t1, color='tab:orange', alpha=0.18)
+            ax3.axvspan(t0, t1, color='tab:orange', alpha=0.18)
+
+        ax1.plot(rl['t'], rl['theta'], color='tab:blue', linewidth=1.8, label='PPO v3 (7d_int)')
+        ax1.plot(pid['t'], pid['theta'], color='tab:orange', linestyle='--', alpha=0.85, linewidth=1.5, label='Cascade PID Baseline')
+        ax1.axhline(0, color='k', linestyle='--', alpha=0.5)
+        ax1.set_title(spec['title'], fontsize=11, fontweight='bold')
+        if col == 0:
+            ax1.set_ylabel("Angle (deg)")
+        ax1.grid(True, alpha=0.3)
+        ax1.legend(loc='upper right', fontsize=8.5)
+
+        ax2.plot(rl['t'], np.asarray(rl['x']) * 100.0, color='tab:blue', linewidth=1.8, label='PPO v3 (7d_int)')
+        ax2.plot(pid['t'], np.asarray(pid['x']) * 100.0, color='tab:orange', linestyle='--', alpha=0.85, linewidth=1.5, label='Cascade PID Baseline')
+        ax2.axhline(0, color='k', linestyle='--', alpha=0.5)
+        if col == 0:
+            ax2.set_ylabel("Position x (cm)")
+        ax2.grid(True, alpha=0.3)
+        ax2.legend(loc='upper right', fontsize=8.5)
+
+        ax3.plot(rl['t'], rl['pwm'], color='tab:blue', alpha=0.85, linewidth=1.1, label='PPO v3 Applied PWM')
+        ax3.plot(pid['t'], pid['pwm'], color='tab:orange', linestyle='--', alpha=0.75, linewidth=1.0, label='Cascade PID Applied PWM')
+        ax3.axhline(0, color='k', linestyle='--', alpha=0.5)
+        if col == 0:
+            ax3.set_ylabel("Applied PWM")
+        ax3.set_xlabel("Time (seconds)")
+        ax3.grid(True, alpha=0.3)
+        ax3.legend(loc='upper right', fontsize=8.5)
+
+    fig.suptitle(main_title, fontsize=13, fontweight='bold')
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+    print(f"[Plot] Đã lưu đồ thị so sánh sang: {output_path}")

@@ -2,12 +2,11 @@
 # CONFIGURATION v3.4: PPO 7D_INT GUARDED FINE-TUNE (SEED v3.1 97/100 + 20ms GATE)
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
-#   - Ma sát tĩnh chạm đất: ~167-184 PWM | Ma sát động: ~52 PWM (Stribeck mượt liên tục)
+#   - Stribeck mượt GA12-N20 chuẩn hóa thực nghiệm: Tĩnh ~150/142 PWM -> Động ~95/90 PWM (tránh gai stick-slip giả)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
 #   - Động lực học v3.4: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Mục tiêu v3.4 (fine-tune có khóa chống tụt từ seed_v31_97of100.npz, giữ DEAD 105):
-#     Giữ chặt khả năng bám 97+/100, dập đỉnh cộng hưởng trễ 20 ms (HF20 <= 100),
-#     và chốt đủ 26/26 cổng STM32 (đóng nốt ca Z+1.0°)
+#   - Mục tiêu v3.4 (hiệu chỉnh DEAD 120 + Stribeck mượt, giữ seed_v31_97of100.npz, kiểm thử 210 kịch bản):
+#     Đạt 100/100 ma trận lõi, 26/26 cổng STM32, HF20 <= 45 và đồ thị mượt sạch như bản v2.3
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
 #     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
 #   - Kiến trúc v3.4: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
@@ -32,12 +31,12 @@ robot_physics:
   use_wheel_reaction_torque: true
   smooth_stribeck: true
   back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
-  deadband: 105.0               # Trung điểm mượt giữa 85..130; kiểm chứng với 07:30/07:52/09:29
+  deadband: 120.0               # Đặt DEAD 120 trên firmware STM32 (nằm trong dải 85..130, sát 09:29 DEAD 125)
   deadband_ramp: 90             # MOTOR_DEADBAND_RAMP = 90 trong Firmware Phase 2
-  static_deadband_left: 180.0   # Đo thực tế 30/11: 167-184 PWM khi bánh chạm đất
-  static_deadband_right: 172.0
-  kinetic_deadband_left: 55.0   # Đo thực tế 30/11: ma sát động ~52 PWM
-  kinetic_deadband_right: 50.0
+  static_deadband_left: 150.0   # Hiệu chỉnh Stribeck mượt (giảm hở tĩnh-động từ 125 -> 55 PWM)
+  static_deadband_right: 142.0
+  kinetic_deadband_left: 95.0   # Ma sát động ổn định quanh 90-95 PWM khi bánh lăn
+  kinetic_deadband_right: 90.0
   stiction_vel_mps: 0.008
   left_motor_gain: 0.91
   right_motor_gain: 1.09

@@ -483,12 +483,13 @@ class PolicyEvaluator:
 
     def evaluate_extended_stress(self, policy):
         """
-        22 kịch bản kiểm chứng mở rộng sát thực tế:
+        30 kịch bản kiểm chứng mở rộng sát thực tế:
           - Dốc sàn (4 ca): ±1.0°, ±0.5° (12s)
-          - Lệch vị trí ban đầu Recenter (4 ca): ±10 cm, ±5 cm (10s)
+          - Lệch vị trí ban đầu Recenter (6 ca): ±10 cm, ±5 cm (10s) và ±15 cm (12s)
           - Đẩy kép liên tiếp t=2s & t=5s (4 ca): +0.5/-0.5, -0.5/+0.5, +0.5/+0.5, -0.5/-0.5 N
+          - Đẩy cực đại (2 ca): ±0.85 N (10s)
           - Biến thiên phần cứng (6 ca): Khối lượng ±11%, Ma sát ±15%, Pin 5.4V/6.5V (kèm đẩy +0.4 N)
-          - Phối hợp khắc nghiệt (4 ca): ZERO ±1° + đẩy ±0.5N, ZERO +1° + dốc -0.5°, Trễ 20ms + đẩy +0.5N
+          - Phối hợp khắc nghiệt & chạy dài (8 ca): ZERO + đẩy, ZERO + dốc, Trễ 20ms + đẩy/ZERO, Pin yếu + tải nặng, Ma sát + dốc, Chạy dài 30s + ZERO
         """
         specs = [
             ("Dốc sàn -1.0°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, slope_deg=-1.0)),
@@ -513,6 +514,14 @@ class PolicyEvaluator:
             ("Combo ZERO -1.0° & Đẩy -0.5N", dict(init_theta_deg=0.0, kick_n=-0.5, vbat_v=self.nominal_vbat, duration=12.0, zero_offset_deg=-1.0)),
             ("Combo ZERO +1.0° & Dốc -0.5°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, zero_offset_deg=+1.0, slope_deg=-0.5)),
             ("Combo Trễ 20ms & Đẩy +0.5N", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=self.nominal_vbat, duration=10.0, latency_steps=4)),
+            ("Đẩy mạnh +0.85 N", dict(init_theta_deg=0.0, kick_n=+0.85, vbat_v=self.nominal_vbat, duration=10.0)),
+            ("Đẩy mạnh -0.85 N", dict(init_theta_deg=0.0, kick_n=-0.85, vbat_v=self.nominal_vbat, duration=10.0)),
+            ("Recenter xa x=-15 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, init_x_m=-0.15)),
+            ("Recenter xa x=+15 cm", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, init_x_m=+0.15)),
+            ("Combo Pin yếu 5.4V + Mass +11% + Đẩy +0.5N", dict(init_theta_deg=0.0, kick_n=+0.5, vbat_v=5.4, mass_kg=0.39, duration=10.0)),
+            ("Combo Trễ 20ms & ZERO +1.0°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=12.0, latency_steps=4, zero_offset_deg=+1.0)),
+            ("Combo Ma sát +15% + Dốc +0.5° + Đẩy +0.4N", dict(init_theta_deg=0.0, kick_n=+0.4, vbat_v=self.nominal_vbat, duration=12.0, deadband_phys_scale=1.15, slope_deg=+0.5)),
+            ("Chạy dài 30s & Lệch ZERO +1.0°", dict(init_theta_deg=0.0, kick_n=0.0, vbat_v=self.nominal_vbat, duration=30.0, zero_offset_deg=+1.0)),
         ]
         runs = []
         for idx, (label, kw) in enumerate(specs, start=1):

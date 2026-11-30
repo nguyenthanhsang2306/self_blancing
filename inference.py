@@ -5,7 +5,12 @@ import argparse
 import yaml
 import numpy as np
 
-from src.utils import plot_simulation_trajectory, export_sb3_c_header, export_onnx
+from src.utils import (
+    plot_simulation_trajectory,
+    plot_controller_comparison,
+    export_sb3_c_header,
+    export_onnx,
+)
 from src.environment import SelfBalancingGymEnv
 from src.models import NumpyMLPPolicy, CascadePIDBaselinePolicy
 from src.evaluator import PolicyEvaluator, compute_band_rms
@@ -66,6 +71,93 @@ def _build_baseline_pid(config, env):
     )
 
 
+def _run_single_trajectory(
+    env,
+    policy,
+    config,
+    *,
+    angle=None,
+    init_x=0.0,
+    kick=0.0,
+    second_kick=0.0,
+    second_kick_t=5.0,
+    zero_offset=0.0,
+    slope=0.0,
+    latency=None,
+    vbat=None,
+    mass=None,
+    duration=10.0,
+    seed=42,
+):
+    """Chạy một kịch bản mô phỏng khép kín và trả về chuỗi thời gian + siêu dữ liệu."""
+    if hasattr(policy, 'reset'):
+        policy.reset()
+    nom_vbat = float(vbat) if vbat is not None else float(config['robot_physics'].get('V_bat', 7.4))
+    reset_opts = {'v_bat': nom_vbat, 'fixed_physics': True}
+    if angle is not None:
+        reset_opts['init_theta_deg'] = float(angle)
+    if abs(init_x) > 1e-9:
+        reset_opts['init_x'] = float(init_x)
+    if abs(zero_offset) > 1e-9:
+        reset_opts['zero_offset_deg'] = float(zero_offset)
+    if abs(slope) > 1e-9:
+        reset_opts['slope_deg'] = float(slope)
+    if latency is not None:
+        reset_opts['latency_steps'] = int(latency)
+    if mass is not None:
+        reset_opts['mass_kg'] = float(mass)
+
+    obs, _ = env.reset(seed=seed, options=reset_opts)
+
+    t_hist, theta_hist, x_hist = [], [], []
+    pwm_hist, pwm_before_deadband_hist, effective_pwm_hist = [], [], []
+    latencies = []
+    fallen = False
+
+    steps = int(duration / env.Ts)
+    for step_i in range(steps):
+        t = step_i * env.Ts
+        dist_force = kick if (2.0 <= t <= 2.10 and abs(kick) > 1e-9) else 0.0
+        if abs(second_kick) > 1e-9 and (second_kick_t <= t <= second_kick_t + 0.10):
+            dist_force += second_kick
+
+        t_start = time.perf_counter()
+        action = policy.forward(obs)
+        latencies.append((time.perf_counter() - t_start) * 1e6)
+
+        obs, _, terminated, _, info = env.step(action, disturbance=dist_force)
+
+        t_hist.append(t)
+        theta_hist.append(info['theta_deg'])
+        x_hist.append(info['x_pos'])
+        pwm_hist.append(info['applied_pwm'])
+        pwm_before_deadband_hist.append(info['u_ppo'])
+        effective_pwm_hist.append(info['effective_pwm'])
+
+        if terminated:
+            fallen = True
+            print(f"[Sim] Robot ngã tại t = {t:.2f}s (Góc = {info['theta_deg']:.1f}°)")
+            break
+
+    kick_windows = []
+    if abs(kick) > 1e-9:
+        kick_windows.append((2.0, 2.10))
+    if abs(second_kick) > 1e-9:
+        kick_windows.append((float(second_kick_t), float(second_kick_t) + 0.10))
+
+    return {
+        't': t_hist,
+        'theta': theta_hist,
+        'x': x_hist,
+        'pwm': pwm_hist,
+        'u_ppo': pwm_before_deadband_hist,
+        'effective_pwm': effective_pwm_hist,
+        'fallen': fallen,
+        'latencies': latencies,
+        'kick_windows': kick_windows,
+    }
+
+
 def run_inference():
     parser = argparse.ArgumentParser(description="Test & Evaluate RL / PID Self-Balancing Robot Controller")
     parser.add_argument("--config", type=str, default="configs/real_6v_cad_v2.yaml", help="Path to config")
@@ -80,8 +172,16 @@ def run_inference():
     parser.add_argument("--report-out", type=str, default=None, help="Optional Markdown file path to save report")
     parser.add_argument("--kick", type=float, default=0.0, help="External disturbance force in Newtons (default: 0.0)")
     parser.add_argument("--angle", type=float, default=None, help="Specific initial pitch angle in degrees")
+    parser.add_argument("--init-x", type=float, default=0.0, help="Initial wheel position offset in meters")
+    parser.add_argument("--second-kick", type=float, default=0.0, help="Optional second disturbance force in Newtons")
+    parser.add_argument("--second-kick-t", type=float, default=5.0, help="Start time in seconds for --second-kick")
     parser.add_argument("--zero-offset", type=float, default=0.0, help="Artificial ZERO calibration offset in degrees for single-run test")
     parser.add_argument("--slope", type=float, default=0.0, help="Artificial floor slope angle in degrees for single-run test")
+    parser.add_argument("--latency", type=int, default=None, help="Override fixed latency steps for single-run test")
+    parser.add_argument("--vbat", type=float, default=None, help="Override battery voltage for single-run test")
+    parser.add_argument("--mass", type=float, default=None, help="Override robot mass in kg for single-run test")
+    parser.add_argument("--title", type=str, default=None, help="Optional custom plot title")
+    parser.add_argument("--plot-suite", type=str, default=None, help="Output directory to render the full 9-figure diagnostic & PID comparison suite")
     parser.add_argument("--duration", type=float, default=10.0, help="Simulation duration in seconds (default: 10.0s)")
     parser.add_argument("--eval-matrix", action="store_true", help="Run full 98-scenario evaluation matrix")
     parser.add_argument("--symmetric", action="store_true", help="Force odd-symmetric inference")
@@ -223,7 +323,7 @@ def run_inference():
             export_onnx(policy, args.export_onnx)
 
     if args.eval_matrix:
-        n_ext = 22 if evaluator.extended_stress else 0
+        n_ext = 30 if evaluator.extended_stress else 0
         n_total_suite = (
             (98 + len(evaluator.quick_zero_offsets_deg))
             + (len(evaluator.stress_delays) * 2 + len(evaluator.stress_zero_offsets_deg))
@@ -253,6 +353,106 @@ def run_inference():
             with open(args.report_out, "w", encoding="utf-8") as rf:
                 rf.write(full_report + "\n")
             print(f"[Report] Đã lưu báo cáo đánh giá sang: {args.report_out}")
+        if not args.plot_suite:
+            return
+
+    if args.plot_suite:
+        out_dir = os.path.abspath(args.plot_suite)
+        os.makedirs(out_dir, exist_ok=True)
+        prefix = "v3_ppo_" if str(getattr(env, 'obs_mode', '')).lower() == '7d_int' else "rl_"
+        suite_specs = [
+            (
+                f"{prefix}kick0p5N.png",
+                "PPO v3: Kick +0.5 N (0°, 6.0V, 10s)",
+                dict(angle=0.0, kick=0.5, duration=10.0),
+            ),
+            (
+                f"{prefix}kick0p7N_3deg.png",
+                "PPO v3: Initial +3.0° + Strong Kick +0.7 N (10s)",
+                dict(angle=3.0, kick=0.7, duration=10.0),
+            ),
+            (
+                f"{prefix}zero_offset_1p2deg.png",
+                "PPO v3: ZERO Offset +1.2° (15s)",
+                dict(angle=0.0, zero_offset=1.2, duration=15.0),
+            ),
+            (
+                f"{prefix}combo_zero1p0_kick0p5.png",
+                "PPO v3: Combo ZERO +1.0° + Kick +0.5 N (12s)",
+                dict(angle=0.0, zero_offset=1.0, kick=0.5, duration=12.0),
+            ),
+            (
+                f"{prefix}slope_1p0deg.png",
+                "PPO v3: Floor Slope +1.0° (12s)",
+                dict(angle=0.0, slope=1.0, duration=12.0),
+            ),
+            (
+                f"{prefix}recenter_10cm.png",
+                "PPO v3: Recenter from x = +10 cm (10s)",
+                dict(angle=0.0, init_x=0.10, duration=10.0),
+            ),
+            (
+                f"{prefix}double_kick.png",
+                "PPO v3: Double Kick (+0.5 N @ 2s, -0.5 N @ 5s, 10s)",
+                dict(angle=0.0, kick=0.5, second_kick=-0.5, second_kick_t=5.0, duration=10.0),
+            ),
+            (
+                f"{prefix}delay20ms_kick0p5N.png",
+                "PPO v3: Hardware Latency 20 ms + Kick +0.5 N (10s)",
+                dict(angle=0.0, kick=0.5, latency=4, duration=10.0),
+            ),
+        ]
+
+        print("\n==============================================================================")
+        print(f"      XUẤT BỘ 9 ĐỒ THỊ CHẨN ĐOÁN & SO SÁNH ({out_dir})")
+        print("==============================================================================")
+        print("| Kịch bản | Max |θ| | Max |x| | Final |x| | Giữ VT | HF PWM |")
+        print("|:---|:---:|:---:|:---:|:---:|:---:|")
+
+        saved_trajs = {}
+        for fname, title, kw in suite_specs:
+            tr = _run_single_trajectory(env, policy, config, seed=42, **kw)
+            saved_trajs[fname] = (tr, kw)
+            fig_path = os.path.join(out_dir, fname)
+            plot_simulation_trajectory(
+                tr['t'], tr['theta'], tr['x'], tr['pwm'], fig_path,
+                pwm_before_deadband=tr['u_ppo'],
+                effective_pwm=tr['effective_pwm'],
+                title=title,
+                kick_windows=tr['kick_windows'],
+                hold_angle_deg=evaluator.hold_angle_deg,
+                hold_pos_m=evaluator.hold_pos_m,
+            )
+            dur = float(kw['duration'])
+            held, _ = evaluator.compute_hold_metrics(tr['t'], tr['theta'], tr['x'], tr['fallen'], dur)
+            hf = compute_band_rms(tr['pwm'], env.Ts, f_low=8.0, f_high=30.0)
+            max_deg = float(np.max(np.abs(tr['theta'])))
+            max_x = float(np.max(np.abs(tr['x'])))
+            fin_x = float(abs(tr['x'][-1]))
+            print(f"| {title} | {max_deg:.2f}° | {max_x*100:.2f} cm | {fin_x*100:.2f} cm | {'ĐẠT' if held else 'CHƯA'} | {hf:.1f} |")
+
+        pid_pol = _build_baseline_pid(config, env)
+        tr_rl_kick, kw_kick = saved_trajs[f"{prefix}kick0p5N.png"]
+        tr_pid_kick = _run_single_trajectory(env, pid_pol, config, seed=42, **kw_kick)
+        tr_rl_zero, kw_zero = saved_trajs[f"{prefix}zero_offset_1p2deg.png"]
+        tr_pid_zero = _run_single_trajectory(env, pid_pol, config, seed=42, **kw_zero)
+
+        compare_specs = [
+            {
+                'title': "Kick +0.5 N (0°, 6.0V, 10s)",
+                'kick_windows': tr_rl_kick['kick_windows'],
+                'rl': tr_rl_kick,
+                'pid': tr_pid_kick,
+            },
+            {
+                'title': "ZERO Offset +1.2° (15s)",
+                'kick_windows': tr_rl_zero['kick_windows'],
+                'rl': tr_rl_zero,
+                'pid': tr_pid_zero,
+            },
+        ]
+        compare_path = os.path.join(out_dir, f"{prefix}vs_pid_compare.png")
+        plot_controller_comparison(compare_specs, compare_path)
         return
 
     # Chạy đơn kịch bản và vẽ đồ thị
@@ -262,51 +462,29 @@ def run_inference():
     print(f"      Thời gian mô phỏng:     {args.duration:.1f} s                            ")
     print("==============================================================================")
 
-    if hasattr(policy, 'reset'):
-        policy.reset()
-    reset_opts = {'v_bat': config['robot_physics'].get('V_bat', 7.4), 'fixed_physics': True}
-    if args.angle is not None:
-        reset_opts['init_theta_deg'] = args.angle
-    if abs(args.zero_offset) > 1e-9:
-        reset_opts['zero_offset_deg'] = float(args.zero_offset)
-    if abs(args.slope) > 1e-9:
-        reset_opts['slope_deg'] = float(args.slope)
-
-    obs, _ = env.reset(seed=42, options=reset_opts)
-
-    t_hist = []
-    theta_hist = []
-    x_hist = []
-    pwm_hist = []
-    pwm_before_deadband_hist = []
-    effective_pwm_hist = []
-    fallen = False
-
-    steps = int(args.duration / env.Ts)
-    latencies = []
-
-    for step_i in range(steps):
-        t = step_i * env.Ts
-        dist_force = args.kick if (2.0 <= t <= 2.10 and args.kick != 0.0) else 0.0
-
-        t_start = time.perf_counter()
-        action = policy.forward(obs)
-        lat = (time.perf_counter() - t_start) * 1e6
-        latencies.append(lat)
-
-        obs, reward, terminated, truncated, info = env.step(action, disturbance=dist_force)
-
-        t_hist.append(t)
-        theta_hist.append(info['theta_deg'])
-        x_hist.append(info['x_pos'])
-        pwm_hist.append(info['applied_pwm'])
-        pwm_before_deadband_hist.append(info['u_ppo'])
-        effective_pwm_hist.append(info['effective_pwm'])
-
-        if terminated:
-            fallen = True
-            print(f"[Sim] Robot ngã tại t = {t:.2f}s (Góc = {info['theta_deg']:.1f}°)")
-            break
+    tr = _run_single_trajectory(
+        env, policy, config,
+        angle=args.angle,
+        init_x=args.init_x,
+        kick=args.kick,
+        second_kick=args.second_kick,
+        second_kick_t=args.second_kick_t,
+        zero_offset=args.zero_offset,
+        slope=args.slope,
+        latency=args.latency,
+        vbat=args.vbat,
+        mass=args.mass,
+        duration=args.duration,
+        seed=42,
+    )
+    t_hist = tr['t']
+    theta_hist = tr['theta']
+    x_hist = tr['x']
+    pwm_hist = tr['pwm']
+    pwm_before_deadband_hist = tr['u_ppo']
+    effective_pwm_hist = tr['effective_pwm']
+    fallen = tr['fallen']
+    latencies = tr['latencies']
 
     fig_dir = config['export']['figures_dir']
     fig_path = args.output_figure if args.output_figure else os.path.join(fig_dir, "rl_inference_test.png")
@@ -316,6 +494,10 @@ def run_inference():
         t_hist, theta_hist, x_hist, pwm_hist, fig_path_abs,
         pwm_before_deadband=pwm_before_deadband_hist,
         effective_pwm=effective_pwm_hist,
+        title=args.title,
+        kick_windows=tr['kick_windows'],
+        hold_angle_deg=evaluator.hold_angle_deg,
+        hold_pos_m=evaluator.hold_pos_m,
     )
 
     avg_lat = float(np.mean(latencies))
