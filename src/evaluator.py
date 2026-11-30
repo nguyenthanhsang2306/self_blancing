@@ -674,11 +674,14 @@ class PolicyEvaluator:
         return "\n".join(lines)
 
     def format_two_stage_report(self, screened_records, full_records, deploy_gate_mode='real_robot'):
-        """Định dạng bảng chọn checkpoint 2 bước: Giai đoạn 2 (22 ca không nhiễu) -> Top 2 (98 ca)."""
+        """Định dạng bảng chọn checkpoint 2 bước: Giai đoạn 2 (không nhiễu) -> Top-K (ma trận đầy đủ)."""
+        n_screen = screened_records[0]['screen_summary']['total_runs'] if screened_records else 22
+        n_full = full_records[0]['full_summary']['total_runs'] if full_records else 98
+        n_top = len(full_records)
         lines = []
-        lines.append("### CHỌN CHECKPOINT 2 BƯỚC (SÀNG LỌC 22 CA KHÔNG NHIỄU -> TOP 2 TRÊN 98 CA)")
-        lines.append("#### Giai đoạn 2: Sàng lọc trên 18 ca không nhiễu 10s + 4 ca dài không nhiễu (22 ca)")
-        lines.append("| Hạng 22 ca | Checkpoint | Quick 6s (Ngã / Giữ VT) | 22 ca Ngã | 22 ca Giữ VT | Final X TB (22 ca) | HF PWM (8–30 Hz) |")
+        lines.append(f"### CHỌN CHECKPOINT 2 BƯỚC (SÀNG LỌC {n_screen} CA KHÔNG NHIỄU -> TOP {n_top} TRÊN {n_full} CA)")
+        lines.append(f"#### Giai đoạn 2: Sàng lọc trên {n_screen} ca không nhiễu (10s + dài 25–30s" + (" + ZERO)" if n_screen > 22 else ")"))
+        lines.append(f"| Hạng {n_screen} ca | Checkpoint | Quick 6s (Ngã / Giữ VT) | {n_screen} ca Ngã | {n_screen} ca Giữ VT | Final X TB ({n_screen} ca) | HF PWM (8–30 Hz) |")
         lines.append("|:---:|:---|:---:|:---:|:---:|:---:|:---:|")
         for rank, rec in enumerate(screened_records, start=1):
             ss = rec['screen_summary']
@@ -691,8 +694,8 @@ class PolicyEvaluator:
                 f"{ss.get('mean_hf_pwm_rms', 0.0):.1f} |"
             )
 
-        lines.append("\n#### Giai đoạn 3: Chấm đủ 98 ca cho các bản đứng đầu")
-        lines.append("| Hạng 98 ca | Checkpoint | Ngã (98 ca) | Giữ VT (98 ca) | Final X TB / Max | HF PWM (8–30 Hz) | Không nhiễu 10s | Cổng STM32 |")
+        lines.append(f"\n#### Giai đoạn 3: Chấm đủ {n_full} ca cho các bản đứng đầu")
+        lines.append(f"| Hạng {n_full} ca | Checkpoint | Ngã ({n_full} ca) | Giữ VT ({n_full} ca) | Final X TB / Max | HF PWM (8–30 Hz) | Không nhiễu 10s | Cổng STM32 |")
         lines.append("|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|")
         for rank, rec in enumerate(full_records, start=1):
             fs = rec['full_summary']

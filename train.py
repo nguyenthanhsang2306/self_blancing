@@ -33,6 +33,15 @@ def deep_merge_dict(base, overrides):
     return merged
 
 
+def make_lr_schedule(lr_start, lr_end=None):
+    """Tạo hàm lịch trình LR tuyến tính (constant nếu lr_end=None)."""
+    start = float(lr_start)
+    if lr_end is None or abs(float(lr_end) - start) < 1e-12:
+        return lambda _progress_remaining: start
+    end = float(lr_end)
+    return lambda progress_remaining: end + (start - end) * float(progress_remaining)
+
+
 def make_env_fn(config, env_rank, base_seed):
     def _init():
         return SelfBalancingGymEnv(config, env_rank=env_rank, seed=base_seed + env_rank * 1009)
@@ -254,7 +263,7 @@ def _build_sb3_model(
             return PPO(policy_cls, train_env, **ppo_kwargs)
         else:
             a2c_n_steps = int(rl_cfg.get('a2c_n_steps', 64))
-            a2c_lr = float(learning_rate)
+            a2c_lr = learning_rate if callable(learning_rate) else float(learning_rate)
             return A2C(
                 policy_cls,
                 train_env,
@@ -496,14 +505,17 @@ def train():
             st_cfg = deep_merge_dict(config, st.get('env_overrides', {}))
             st_steps = int(st.get('timesteps', total_timesteps // max(1, len(curriculum_cfg))))
             st_lr = float(st.get('learning_rate', learning_rate)) * a2c_lr_scale
+            st_lr_end_raw = st.get('learning_rate_end', None)
+            st_lr_end = (float(st_lr_end_raw) * a2c_lr_scale) if st_lr_end_raw is not None else None
             st_name = str(st.get('name', f"stage_{idx + 1}"))
-            stages.append((st_name, st_cfg, st_steps, st_lr))
+            stages.append((st_name, st_cfg, st_steps, st_lr, st_lr_end))
     else:
         single_lr = float(rl_cfg['a2c_learning_rate']) if (algo_name == 'A2C' and args.learning_rate is None and 'a2c_learning_rate' in rl_cfg) else learning_rate
-        stages = [("single", config, total_timesteps, single_lr)]
+        stages = [("single", config, total_timesteps, single_lr, None)]
 
     # Xây dựng môi trường & model ở giai đoạn đầu
-    first_name, first_cfg, first_steps, first_lr = stages[0]
+    first_name, first_cfg, first_steps, first_lr, first_lr_end = stages[0]
+    first_lr_arg = make_lr_schedule(first_lr, first_lr_end) if first_lr_end is not None else first_lr
     train_env = _build_vec_env(first_cfg, seed)
 
     if args.resume_sb3:
@@ -514,7 +526,7 @@ def train():
         print(f"[Resume] Đã nạp toàn bộ SB3 {algo_name} (Actor + Critic + Optimizer) từ: {args.resume_sb3}")
     else:
         model = _build_sb3_model(
-            algo_name, train_env, first_cfg, first_lr, seed, tb_log_dir,
+            algo_name, train_env, first_cfg, first_lr_arg, seed, tb_log_dir,
             use_bias_free=use_bias_free, use_odd_sym=use_odd_sym, torch_module=torch,
         )
 
@@ -657,12 +669,13 @@ def train():
     eval_callback = TopKQuickCheckpointCallback(eval_freq_steps=eval_freq, top_k=args.top_k, verbose=1)
 
     # Huấn luyện đơn giai đoạn hoặc Curriculum nhiều giai đoạn
-    for stage_idx, (st_name, st_cfg, st_steps, st_lr) in enumerate(stages):
-        print(f"\n[Curriculum {stage_idx + 1}/{len(stages)}] Giai đoạn `{st_name}`: {st_steps} steps, lr={st_lr:.2e}")
+    for stage_idx, (st_name, st_cfg, st_steps, st_lr, st_lr_end) in enumerate(stages):
+        lr_msg = f"lr={st_lr:.2e} -> {st_lr_end:.2e}" if st_lr_end is not None else f"lr={st_lr:.2e}"
+        print(f"\n[Curriculum {stage_idx + 1}/{len(stages)}] Giai đoạn `{st_name}`: {st_steps} steps, {lr_msg}")
         if stage_idx > 0:
             new_vec_env = _build_vec_env(st_cfg, seed + stage_idx * 100)
             model.set_env(new_vec_env)
-            model.lr_schedule = get_schedule_fn(st_lr)
+            model.lr_schedule = make_lr_schedule(st_lr, st_lr_end)
 
         model.learn(
             total_timesteps=st_steps,
@@ -732,8 +745,10 @@ def train():
         })
 
     top_full_n = min(len(candidates), 3)
+    n_screen_cases = 22 + len(evaluator.quick_zero_offsets_deg)
+    n_full_cases = 98 + len(evaluator.quick_zero_offsets_deg)
     print("\n" + "=" * 78)
-    print(f"   CHỌN CHECKPOINT 2 BƯỚC ({len(candidates)} ỨNG VIÊN -> 22 CA KHÔNG NHIỄU -> TOP {top_full_n} / 98 CA)")
+    print(f"   CHỌN CHECKPOINT 2 BƯỚC ({len(candidates)} ỨNG VIÊN -> {n_screen_cases} CA KHÔNG NHIỄU -> TOP {top_full_n} / {n_full_cases} CA)")
     print("=" * 78)
     screened_records, full_records = evaluator.select_top_candidates(candidates, top_full=top_full_n)
 
