@@ -1,15 +1,16 @@
 # ==============================================================================
-# CONFIGURATION v3.4: PPO 7D_INT GUARDED FINE-TUNE (SEED v3.1 97/100 + 20ms GATE)
+# CONFIGURATION v3.5: PPO 7D_INT ANTI-HUNTING POLISH (SEED v3.4 100/100 + DEAD 120)
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
 #   - Stribeck mượt GA12-N20 chuẩn hóa thực nghiệm: Tĩnh ~150/142 PWM -> Động ~95/90 PWM (tránh gai stick-slip giả)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
-#   - Động lực học v3.4: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Mục tiêu v3.4 (hiệu chỉnh DEAD 120 + Stribeck mượt, giữ seed_v31_97of100.npz, kiểm thử 210 kịch bản):
-#     Đạt 100/100 ma trận lõi, 26/26 cổng STM32, HF20 <= 45 và đồ thị mượt sạch như bản v2.3
+#   - Động lực học v3.5: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
+#   - Mục tiêu v3.5 (vi tinh chỉnh từ seed_v34_100of100.npz, DEAD 120, kiểm thử 210 kịch bản):
+#     Cắt dao động vị trí chậm 3-4s, kéo Final X < 0.45 cm, giữ 100/100 lõi, 26/26 STM32,
+#     HF < 47, HF20 < 40, và nâng tỷ lệ đạt Stress ZERO & 30 ca mở rộng
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
 #     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
-#   - Kiến trúc v3.4: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
+#   - Kiến trúc v3.5: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
 
@@ -88,21 +89,21 @@ domain_randomization:
 reward_weights:
   reward_mode: "smooth"
   r_alive: 1.0
-  r_hold_bonus: 0.25
+  r_hold_bonus: 0.40
   sigma_theta_deg: 4.0
   sigma_pos_m: 0.035
-  w_theta: 32.0
-  w_dtheta: 1.35
-  w_pos: 5.5
-  w_vel: 2.00
+  w_theta: 34.0
+  w_dtheta: 1.50
+  w_pos: 5.8
+  w_vel: 3.20
   w_action: 0.020
-  w_action_diff: 3.30
-  w_action_jerk: 2.30
-  w_pwm_diff: 3.20
-  near_origin_vel_max: 0.0
-  near_origin_pos_m: 0.04
-  near_origin_theta_deg: 1.5
-  near_origin_vel_mps: 0.02
+  w_action_diff: 2.80
+  w_action_jerk: 1.80
+  w_pwm_diff: 2.60
+  near_origin_vel_max: 0.03
+  near_origin_pos_m: 0.025
+  near_origin_theta_deg: 1.0
+  near_origin_vel_mps: 0.015
   fall_penalty: 100.0
 
 rl_training:
@@ -116,9 +117,11 @@ rl_training:
   learning_rate: 0.0003
   gamma: 0.992
   gae_lambda: 0.95
+  clip_range: 0.10
+  n_epochs: 6
   batch_size: 128
   n_steps: 512
-  ent_coef: 0.0005
+  ent_coef: 0.0001
   eval_freq: 25000
 
 curriculum:
