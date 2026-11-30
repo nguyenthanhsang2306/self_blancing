@@ -1,0 +1,188 @@
+# ==============================================================================
+# CONFIGURATION v3.0: PPO 7D_INT (Position Integral) + 30/11 HARDWARE CALIBRATION
+# Cập nhật theo số đo thực nghiệm ngày 30/11/2026 (TONG_HOP_CONG_VIEC.md Mục 19):
+#   - Ma sát tĩnh chạm đất: ~171-184 PWM | Ma sát động: ~52 PWM
+#   - Back-EMF: ~31.4 PWM/(cm/s) -> 18.0 V/(m/s) @ 6.0V (Km=0.28, Vbat=6.0)
+#   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
+#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50
+#   - LƯU Ý: deadband=105.0 & deadband_ramp=90 là giá trị tạm trước khi chốt từ
+#     3 lượt LOG 2 (DEAD 85 / 105 / 135, BEMF 0) qua scripts/calibrate_sim_from_log.py
+#   - Kiến trúc v3: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
+#     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
+# ==============================================================================
+
+system:
+  experiment_name: "sb3_balancing_robot_real_6v_cad_v3_ppo"
+  seed: 42
+  device: "auto"
+  output_dir: "outputs"
+
+robot_physics:
+  M: 0.350
+  m: 0.030
+  l: 0.0329
+  r: 0.022
+  J: 0.00070
+  b: 0.050
+  Km: 0.28
+  V_bat: 6.0
+  use_wheel_reaction_torque: true
+  smooth_stribeck: true
+  back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
+  deadband: 105.0               # Tạm giữa 85..135; sẽ chốt sau khi chạy LOG 2 A/D/C
+  deadband_ramp: 90             # MOTOR_DEADBAND_RAMP = 90 trong Firmware Phase 2
+  static_deadband_left: 180.0   # Đo thực tế 30/11: 171-184 PWM khi bánh chạm đất
+  static_deadband_right: 172.0
+  kinetic_deadband_left: 55.0   # Đo thực tế 30/11: ma sát động ~52 PWM
+  kinetic_deadband_right: 50.0
+  stiction_vel_mps: 0.008
+  left_motor_gain: 0.91
+  right_motor_gain: 1.09
+  motor_tau_s: 0.012            # Trễ điện cơ motor bậc 1 (~12 ms)
+  gear_backlash_deg: 2.0        # Độ rơ hộp số N20 ~2°
+  action_lpf_alpha: 0.60
+  gyro_lpf_alpha: 0.55          # GYRO_LPF_ALPHA = 0.55f trên ICM-20602
+  ppo_boost: 1.00
+  enc_cpr: 1400.0
+  pos_loop_divider: 4
+  vel_filter_n: 24.0            # Đồng bộ VEL_FILTER_N = 24 trong Firmware Phase 2
+  Ts: 0.005
+  max_pwm: 999.0
+  latency_steps: 2              # Trễ danh định 10 ms (2 chu kỳ)
+  emf_ff_pwm_per_mps: 0.0       # Giữ 0 (firmware Phase 2 mặc định BEMF = 0)
+
+gym_env:
+  obs_mode: "7d_int"            # [theta, dtheta, x, v, pos_int, prev_action, prev_action2]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.35, 1.0, 1.0]
+  pos_int_limit_ms: 0.40        # Anti-windup giới hạn |∫x dt| <= 0.40 m*s
+  pos_int_freeze_deg: 3.5       # Đóng băng tích phân khi |theta| > 3.5° (tránh windup khi bị đẩy)
+  action_mode: "continuous"
+  max_episode_steps: 2000       # 10.0 giây @ 200 Hz để PPO học đủ chu kỳ kéo tích phân
+  fall_angle_deg: 15.0
+  position_limit_m: 1.0
+  target_position: 0.0
+  recenter_init_prob: 0.35
+  init_theta_max_deg: 5.2
+  kick_prob: 0.45
+  kick_force_range: [0.25, 0.75]
+
+domain_randomization:
+  enabled: true
+  mass_range: [0.32, 0.39]
+  com_height_range: [0.030, 0.036]
+  inertia_scale_range: [0.85, 1.15]
+  slope_range_deg: [-1.0, 1.0]         # Nới rộng vì 7D_int đã có tích phân tự bù dốc
+  zero_offset_range_deg: [-2.0, 2.0]   # Phủ trọn lệch ZERO thực tế (4.3°..6.8°) khi tháo/lắp pin
+  friction_range: [0.04, 0.07]
+  battery_voltage_range: [5.6, 6.4]
+  latency_steps_range: [1, 6]          # Ngẫu nhiên hóa trễ 5–30 ms
+  motor_tau_range: [0.008, 0.020]
+  back_emf_scale_range: [0.85, 1.15]
+  deadband_phys_scale_range: [0.85, 1.15]
+  imu_noise_std_deg: 0.08
+  gyro_noise_std_dps: 0.80
+  gyro_bias_range_dps: [-0.25, 0.25]
+
+reward_weights:
+  reward_mode: "smooth"
+  r_alive: 1.0
+  r_hold_bonus: 0.25
+  sigma_theta_deg: 4.0
+  sigma_pos_m: 0.035
+  w_theta: 28.0
+  w_dtheta: 1.60
+  w_pos: 4.0
+  w_vel: 2.00
+  w_action: 0.015
+  w_action_diff: 2.00
+  w_action_jerk: 1.50
+  w_pwm_diff: 1.20
+  fall_penalty: 100.0
+
+rl_training:
+  algorithm: "PPO"
+  net_arch: [32, 32]
+  bias_free: true
+  odd_symmetric: false
+  fast_tanh: true
+  n_envs: 8
+  total_timesteps: 1500000
+  learning_rate: 0.0003
+  gamma: 0.995                  # Tầm nhìn hiệu dụng ~1.0 s (200 bước) cho khâu tích phân
+  gae_lambda: 0.97
+  batch_size: 256
+  n_steps: 512
+  target_kl: 0.02
+  ent_coef: 0.0005
+  eval_freq: 25000
+
+curriculum:
+  - name: "stage1_balance"
+    timesteps: 250000
+    learning_rate: 0.0003
+    env_overrides:
+      gym_env:
+        init_theta_max_deg: 2.5
+        recenter_init_prob: 0.0
+        kick_prob: 0.0
+      domain_randomization:
+        slope_range_deg: [0.0, 0.0]
+        zero_offset_range_deg: [0.0, 0.0]
+        latency_steps_range: [1, 2]
+        gyro_bias_range_dps: [0.0, 0.0]
+  - name: "stage2_delay_kick_zero"
+    timesteps: 500000
+    learning_rate: 0.0002
+    env_overrides:
+      gym_env:
+        init_theta_max_deg: 4.5
+        recenter_init_prob: 0.30
+        kick_prob: 0.35
+        kick_force_range: [0.20, 0.55]
+      domain_randomization:
+        slope_range_deg: [-0.50, 0.50]
+        zero_offset_range_deg: [-0.80, 0.80]
+        latency_steps_range: [1, 4]
+  - name: "stage3_full_dr"
+    timesteps: 750000
+    learning_rate: 0.0001
+    env_overrides: {}
+
+baseline_pid:
+  # Firmware Phase 2 (Project_self_BALANCING 30/11)
+  kp_angle: 115.0
+  ki_angle: 0.0
+  kd_angle: 6.0
+  kp_pos: 14.0
+  ki_pos: 0.5
+  kd_pos: 30.0
+  kp2_thresh_deg: 2.0
+  kp2_mult: 2.0
+  tref_limit_deg: 5.0
+  pos_int_limit_deg: 3.2
+  pos_int_freeze_deg: 3.5
+  tref_lpf_alpha: 0.50
+  use_com_state: true
+  com_height_m: 0.0329
+
+evaluation:
+  test_vbats: [5.8, 6.0, 6.2]
+  nominal_vbat: 6.0
+  test_kicks: [0.0, 0.40, -0.40, 0.70, -0.70]
+  zero_kicks: [0.50, -0.50]
+  long_kick: 0.40
+  hold_angle_deg: 1.0
+  hold_pos_m: 0.020
+  stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
+  stress_zero_offsets_deg: [-1.5, -1.0, 1.0, 1.5]
+  max_kd_dps: 12.0
+  max_hf_pwm_rms: 100.0
+
+export:
+  checkpoint_dir: "outputs/checkpoints"
+  figures_dir: "outputs/figures"
+  header_output_dir: "outputs/firmware_headers"
+  header_filename: "rl_sb3_stm32.h"
+  tensorboard_dir: "outputs/tensorboard"
+  export_onnx: true
+  onnx_output_dir: "outputs/onnx"

@@ -60,6 +60,9 @@ def _build_baseline_pid(config, env):
         obs_inv_scale=env.obs_inv_scale,
         use_com_state=bool(pid_cfg.get('use_com_state', False)),
         com_height_m=float(pid_cfg.get('com_height_m', env.l_nom)),
+        kp2_thresh_deg=float(pid_cfg.get('kp2_thresh_deg', 0.0)),
+        kp2_mult=float(pid_cfg.get('kp2_mult', 1.0)),
+        pos_int_freeze_deg=float(pid_cfg.get('pos_int_freeze_deg', 0.0)),
     )
 
 

@@ -104,6 +104,8 @@ class SelfBalancingGymEnv(gym.Env):
 
         env_cfg = config.get('gym_env', {})
         self.obs_mode = str(env_cfg.get('obs_mode', '9d')).lower()
+        self.pos_int_limit = float(env_cfg.get('pos_int_limit_ms', 0.40))
+        self.pos_int_freeze_rad = math.radians(float(env_cfg.get('pos_int_freeze_deg', 3.5)))
         self.action_mode = env_cfg.get('action_mode', 'continuous')
         self.discrete_levels = np.array(
             env_cfg.get('discrete_actions', [-1.0, -0.3, -0.1, 0.0, 0.1, 0.3, 1.0]),
@@ -174,6 +176,11 @@ class SelfBalancingGymEnv(gym.Env):
             raw_high = np.array([
                 self.fall_angle * 1.5, 15.0, self.pos_limit * 1.5, 10.0, 2.0, 1.0, 1.0,
             ], dtype=np.float32)
+        elif self.obs_mode == '7d_int':
+            raw_high = np.array([
+                self.fall_angle * 1.5, 15.0, self.pos_limit * 1.5, 10.0,
+                self.pos_int_limit * 1.5, 1.0, 1.0,
+            ], dtype=np.float32)
         else:
             raw_high = np.array([
                 self.fall_angle * 1.5, 15.0, self.pos_limit * 1.5, 10.0,
@@ -227,6 +234,9 @@ class SelfBalancingGymEnv(gym.Env):
         self.gyro_filt = 0.0
         self.backlash_pos = 0.0
         self.v_ref = 0.0
+        self.pos_int = 0.0
+        self.last_meas_theta = 0.0
+        self.last_meas_x = 0.0
         self.step_count = 0
         self.total_env_steps = 0
         self.cur_latency_steps = self.base_latency_steps
@@ -250,6 +260,8 @@ class SelfBalancingGymEnv(gym.Env):
 
     def _get_obs(self):
         meas_s = self._get_meas_state()
+        self.last_meas_theta = float(meas_s[0])
+        self.last_meas_x = float(meas_s[2])
 
         if self.obs_mode == '9d':
             raw_obs = np.array([
@@ -267,6 +279,11 @@ class SelfBalancingGymEnv(gym.Env):
             raw_obs = np.array([
                 meas_s[0], meas_s[1], meas_s[2] - self.target_x, meas_s[3],
                 self.v_ref, self.prev_action, self.prev_action2,
+            ], dtype=np.float32)
+        elif self.obs_mode == '7d_int':
+            raw_obs = np.array([
+                meas_s[0], meas_s[1], meas_s[2] - self.target_x, meas_s[3],
+                self.pos_int, self.prev_action, self.prev_action2,
             ], dtype=np.float32)
         else:
             raw_obs = meas_s.astype(np.float32)
@@ -392,6 +409,9 @@ class SelfBalancingGymEnv(gym.Env):
         self.motor_pwm_state = 0.0
         self.gyro_filt = 0.0
         self.backlash_pos = 0.0
+        self.pos_int = 0.0
+        self.last_meas_theta = 0.0
+        self.last_meas_x = 0.0
         self.step_count = 0
         self.latency_buffer = [0.0] * self.cur_latency_steps
 
@@ -610,6 +630,13 @@ class SelfBalancingGymEnv(gym.Env):
         self.prev_action = action_val
         self.prev_firmware_pwm = float(firmware_pwm)
 
+        if abs(self.last_meas_theta) <= self.pos_int_freeze_rad:
+            self.pos_int = float(np.clip(
+                self.pos_int + (self.last_meas_x - self.target_x) * self.Ts,
+                -self.pos_int_limit,
+                self.pos_int_limit,
+            ))
+
         info = {
             "theta_deg": math.degrees(theta),
             "dtheta_dps": math.degrees(dtheta),
@@ -617,6 +644,7 @@ class SelfBalancingGymEnv(gym.Env):
             "v_vel": v,
             "enc_x": self.enc_x,
             "enc_v": self.enc_v,
+            "pos_int": self.pos_int,
             "u_ppo": u_ppo,
             "firmware_pwm": firmware_pwm,
             "applied_pwm": applied_firmware_pwm,
