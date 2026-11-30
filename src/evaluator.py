@@ -78,6 +78,7 @@ class PolicyEvaluator:
 
         self.stress_delays = [int(d) for d in eval_cfg.get('stress_delays', [])]
         self.stress_zero_offsets_deg = [float(z) for z in eval_cfg.get('stress_zero_offsets_deg', [])]
+        self.quick_zero_offsets_deg = [float(z) for z in eval_cfg.get('quick_zero_offsets_deg', [])]
         self.max_kd_dps = eval_cfg.get('max_kd_dps', None)
         if self.max_kd_dps is not None:
             self.max_kd_dps = float(self.max_kd_dps)
@@ -353,10 +354,24 @@ class PolicyEvaluator:
                     res = self.evaluate_single_run(policy, th, k, v, duration=duration, eval_seed=case_seed)
                     results.append(res)
 
+        if quick_eval and self.quick_zero_offsets_deg:
+            for idx, z_deg in enumerate(self.quick_zero_offsets_deg, start=1):
+                res = self.evaluate_single_run(
+                    policy, 0.0, 0.0, self.nominal_vbat,
+                    duration=self.duration, eval_seed=5800 + idx, zero_offset_deg=z_deg,
+                )
+                results.append(res)
+
         if not quick_eval:
             for idx, (th, k, v, dur) in enumerate(self.zero_deg_kick_scenarios, start=1):
                 case_seed = 5500 + idx
                 res = self.evaluate_single_run(policy, th, k, v, duration=dur, eval_seed=case_seed)
+                results.append(res)
+            for idx, z_deg in enumerate(self.quick_zero_offsets_deg, start=1):
+                res = self.evaluate_single_run(
+                    policy, 0.0, 0.0, self.nominal_vbat,
+                    duration=self.duration, eval_seed=5800 + idx, zero_offset_deg=z_deg,
+                )
                 results.append(res)
 
         if not quick_eval and include_long:
@@ -389,6 +404,13 @@ class PolicyEvaluator:
                     policy, th, k, v, duration=long_dur, eval_seed=case_seed
                 )
                 results.append(res)
+
+        for idx, z_deg in enumerate(self.quick_zero_offsets_deg, start=1):
+            res = self.evaluate_single_run(
+                policy, 0.0, 0.0, self.nominal_vbat,
+                duration=self.duration, eval_seed=5800 + idx, zero_offset_deg=z_deg,
+            )
+            results.append(res)
 
         return self._build_summary(results, policy=policy)
 
@@ -562,12 +584,16 @@ class PolicyEvaluator:
         )
         gains = r.get('linearized_gains')
         if gains is not None:
+            ki_part = (
+                f", `Ki_x = {gains['ki_x_pwm_per_cm_s']:.2f} PWM/(cm·s)`"
+                if 'ki_x_pwm_per_cm_s' in gains else ""
+            )
             lines.append(
                 f"- **Độ lợi tuyến tính hóa tại gốc (`obs=0`):** "
                 f"`Kp = {gains['kp_pwm_per_deg']:.2f} PWM/°`, "
                 f"`Kd_eff = {gains['kd_effective_dps']:.2f} PWM/(°/s)` "
                 f"(curr={gains['kd_pwm_per_dps']:.2f}, prev={gains['kd_prev_pwm_per_dps']:.2f}), "
-                f"`Kx = {gains['kx_pwm_per_cm']:.2f} PWM/cm`, "
+                f"`Kx = {gains['kx_pwm_per_cm']:.2f} PWM/cm`{ki_part}, "
                 f"`PWM(0) = {gains['pwm_at_zero']:+.3f}`"
             )
 
@@ -607,8 +633,14 @@ class PolicyEvaluator:
         for res in sample_results:
             status = f"{res['survive_time']:.1f}s" if not res['fallen'] else f"NGÃ ({res['survive_time']:.2f}s)"
             hold_txt = "ĐẠT" if res['position_held'] else "KHÔNG ĐẠT"
+            z_off = res.get('zero_offset_deg')
+            ang_lbl = (
+                f"{res['init_theta']:+4.1f}° (Z{z_off:+.1f}°)"
+                if z_off is not None and abs(z_off) > 1e-6
+                else f"{res['init_theta']:+4.1f}°"
+            )
             lines.append(
-                f"| {res['init_theta']:+4.1f}° | {res['kick']:+5.2f} N | {res['vbat']:.1f}V | "
+                f"| {ang_lbl} | {res['kick']:+5.2f} N | {res['vbat']:.1f}V | "
                 f"{status} | {res['max_deg']:.2f}° | {res['max_x']*100:.1f} cm | "
                 f"{res['final_x']*100:.2f} cm | {hold_txt} | {res['hf_pwm_rms']:.1f} | {res['rms_dpwm']:.1f} |"
             )

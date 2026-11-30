@@ -565,12 +565,13 @@ def train():
         gains = summary.get('linearized_gains') or {}
         kd_eff = gains.get('kd_effective_dps', 0.0)
         kp_deg = gains.get('kp_pwm_per_deg', 0.0)
+        ki_txt = f", Ki_x={gains['ki_x_pwm_per_cm_s']:.2f}" if 'ki_x_pwm_per_cm_s' in gains else ""
         hf_pwm = summary.get('mean_hf_pwm_rms', 0.0)
         return (
             f"[{step_label}] Ngã: {summary['fall_count']}/{summary['total_runs']} ({summary['fall_rate_pct']:.1f}%) | "
             f"Giữ VT: {summary['hold_count']}/{summary['total_runs']} | "
             f"Final X: {summary['mean_final_x_m']*100:.2f}cm | Settle: {settle_str} | "
-            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}"
+            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}{ki_txt}"
         )
 
     step0_cand_path = None
@@ -623,6 +624,8 @@ def train():
                     gains = summary.get('linearized_gains') or {}
                     self.logger.record("eval_quick/kp_pwm_per_deg", gains.get('kp_pwm_per_deg', 0.0))
                     self.logger.record("eval_quick/kd_effective_dps", gains.get('kd_effective_dps', 0.0))
+                    if 'ki_x_pwm_per_cm_s' in gains:
+                        self.logger.record("eval_quick/ki_x_pwm_per_cm_s", gains.get('ki_x_pwm_per_cm_s', 0.0))
 
                 if self.verbose > 0:
                     print("\n" + _fmt_eval_line(f"Eval @ Step {self.num_timesteps}", summary))

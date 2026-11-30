@@ -91,12 +91,16 @@ reward_weights:
   sigma_pos_m: 0.035
   w_theta: 28.0
   w_dtheta: 1.60
-  w_pos: 4.0
+  w_pos: 8.0
   w_vel: 2.00
-  w_action: 0.015
-  w_action_diff: 2.00
-  w_action_jerk: 1.50
-  w_pwm_diff: 1.20
+  w_action: 0.04
+  w_action_diff: 8.00
+  w_action_jerk: 6.00
+  w_pwm_diff: 12.00
+  near_origin_vel_max: 0.08
+  near_origin_pos_m: 0.04
+  near_origin_theta_deg: 1.5
+  near_origin_vel_mps: 0.02
   fall_penalty: 100.0
 
 rl_training:
@@ -106,7 +110,7 @@ rl_training:
   odd_symmetric: false
   fast_tanh: true
   n_envs: 8
-  total_timesteps: 1500000
+  total_timesteps: 1200000
   learning_rate: 0.0003
   gamma: 0.995                  # Tầm nhìn hiệu dụng ~1.0 s (200 bước) cho khâu tích phân
   gae_lambda: 0.97
@@ -118,7 +122,7 @@ rl_training:
 
 curriculum:
   - name: "stage1_balance"
-    timesteps: 250000
+    timesteps: 200000
     learning_rate: 0.0003
     env_overrides:
       gym_env:
@@ -131,7 +135,7 @@ curriculum:
         latency_steps_range: [1, 2]
         gyro_bias_range_dps: [0.0, 0.0]
   - name: "stage2_delay_kick_zero"
-    timesteps: 500000
+    timesteps: 400000
     learning_rate: 0.0002
     env_overrides:
       gym_env:
@@ -144,7 +148,7 @@ curriculum:
         zero_offset_range_deg: [-0.80, 0.80]
         latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
-    timesteps: 750000
+    timesteps: 600000
     learning_rate: 0.0001
     env_overrides: {}
 
@@ -173,6 +177,7 @@ evaluation:
   long_kick: 0.40
   hold_angle_deg: 1.0
   hold_pos_m: 0.020
+  quick_zero_offsets_deg: [-1.0, 1.0]
   stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
   stress_zero_offsets_deg: [-1.5, -1.0, 1.0, 1.5]
   max_kd_dps: 12.0
