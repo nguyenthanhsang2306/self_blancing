@@ -1,4 +1,5 @@
 import os
+import math
 import random
 import numpy as np
 import matplotlib.pyplot as plt
@@ -37,6 +38,10 @@ def export_sb3_c_header(policy, output_path):
     bias_free = bool(getattr(policy, "bias_free", False))
     output_tanh = str(getattr(policy, "output_activation", "clip")).lower() == "tanh"
     fast_tanh = bool(getattr(policy, "fast_tanh", False))
+    is_7d_int = (input_dim == 7 and str(getattr(policy, "obs_mode", "") or "").lower() == "7d_int")
+    pos_int_limit = float(getattr(policy, "pos_int_limit", 0.40))
+    pos_int_freeze_rad = math.radians(float(getattr(policy, "pos_int_freeze_deg", 3.5)))
+    ts_val = float(getattr(policy, "ts", 0.005))
     obs_inv_scale = np.asarray(
         getattr(policy, "obs_inv_scale", np.ones(input_dim, dtype=np.float32)),
         dtype=np.float32,
@@ -81,7 +86,13 @@ def export_sb3_c_header(policy, output_path):
         f.write(f"#define RL_SB3_ODD_SYMMETRIC {1 if (odd_symmetric or bias_free) else 0}\n")
         f.write(f"#define RL_SB3_BIAS_FREE     {1 if bias_free else 0}\n")
         f.write(f"#define RL_SB3_OUTPUT_TANH   {1 if output_tanh else 0}\n")
-        f.write(f"#define RL_SB3_FAST_TANH     {1 if fast_tanh else 0}\n\n")
+        f.write(f"#define RL_SB3_FAST_TANH     {1 if fast_tanh else 0}\n")
+        f.write(f"#define RL_SB3_OBS_MODE_INT  {1 if is_7d_int else 0}\n")
+        if is_7d_int:
+            f.write(f"#define RL_SB3_TS            {ts_val:.7f}f\n")
+            f.write(f"#define RL_SB3_INT_LIMIT     {pos_int_limit:.7f}f\n")
+            f.write(f"#define RL_SB3_INT_FREEZE_RAD {pos_int_freeze_rad:.7f}f\n")
+        f.write("\n")
 
         f.write(f"/* --- Fixed Observation Inverse Scale (1 / obs_scale) --- */\n")
         f.write(f"static const float RL_SB3_OBS_INV_SCALE[{input_dim}] = {{\n    ")
@@ -144,6 +155,7 @@ def export_sb3_c_header(policy, output_path):
         f.write("    float prev_dtheta;\n")
         f.write("    float prev_x;\n")
         f.write("    float prev_v;\n")
+        f.write("    float pos_int;\n")
         f.write("    float prev_action;\n")
         f.write("    float prev_action2;\n")
         f.write("} RL_SB3_Controller_t;\n\n")
@@ -153,6 +165,7 @@ def export_sb3_c_header(policy, output_path):
         f.write("    ctrl->prev_dtheta = 0.0f;\n")
         f.write("    ctrl->prev_x = 0.0f;\n")
         f.write("    ctrl->prev_v = 0.0f;\n")
+        f.write("    ctrl->pos_int = 0.0f;\n")
         f.write("    ctrl->prev_action = 0.0f;\n")
         f.write("    ctrl->prev_action2 = 0.0f;\n")
         f.write("}\n\n")
@@ -215,12 +228,18 @@ def export_sb3_c_header(policy, output_path):
             f.write("    ctrl->prev_v = v;\n")
             f.write("    ctrl->prev_action2 = ctrl->prev_action;\n")
             f.write("    ctrl->prev_action = action;\n\n")
+            if is_7d_int:
+                f.write("    if (fabsf(theta) <= RL_SB3_INT_FREEZE_RAD) {\n")
+                f.write("        ctrl->pos_int += x * RL_SB3_TS;\n")
+                f.write("        if (ctrl->pos_int > RL_SB3_INT_LIMIT) ctrl->pos_int = RL_SB3_INT_LIMIT;\n")
+                f.write("        else if (ctrl->pos_int < -RL_SB3_INT_LIMIT) ctrl->pos_int = -RL_SB3_INT_LIMIT;\n")
+                f.write("    }\n\n")
             f.write("    float pwm = action * 999.0f;\n")
             f.write("    if (pwm > 999.0f) pwm = 999.0f;\n")
             f.write("    else if (pwm < -999.0f) pwm = -999.0f;\n")
             f.write("    return pwm;\n")
 
-        if input_dim == 7:
+        if input_dim == 7 and not is_7d_int:
             f.write("static inline float RL_SB3_StepWithRef(RL_SB3_Controller_t *ctrl, float theta, float dtheta, float x, float v, float v_ref) {\n")
             _emit_step_body([
                 "    float in_vec[7] = {\n",
@@ -237,7 +256,14 @@ def export_sb3_c_header(policy, output_path):
             f.write(" * @brief Hàm suy luận nơ-ron thời gian thực trong chu kỳ ngắt 200 Hz (5 ms)\n")
             f.write(" */\n")
             f.write("static inline float RL_SB3_Step(RL_SB3_Controller_t *ctrl, float theta, float dtheta, float x, float v) {\n")
-            if input_dim == 9:
+            if is_7d_int:
+                vec_lines = [
+                    "    float in_vec[7] = {\n",
+                    "        theta, dtheta, x, v, ctrl->pos_int,\n",
+                    "        ctrl->prev_action, ctrl->prev_action2\n",
+                    "    };\n",
+                ]
+            elif input_dim == 9:
                 vec_lines = [
                     "    float in_vec[9] = {\n",
                     "        theta, dtheta, x, v,\n",

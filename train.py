@@ -1,5 +1,6 @@
 import os
 import sys
+import math
 import copy
 import glob
 import argparse
@@ -232,21 +233,25 @@ def _build_sb3_model(
         if algo_name == 'PPO':
             default_n_steps = max(256, int(2048 / n_envs)) if n_envs > 1 else 2048
             n_steps = int(rl_cfg.get('n_steps', default_n_steps))
-            return PPO(
-                policy_cls,
-                train_env,
+            ppo_kwargs = dict(
                 learning_rate=learning_rate,
                 gamma=gamma,
+                gae_lambda=float(rl_cfg.get('gae_lambda', 0.95)),
                 n_steps=n_steps,
                 batch_size=int(rl_cfg.get('batch_size', 64)),
                 ent_coef=float(rl_cfg.get('ent_coef', 0.001)),
                 clip_range=float(rl_cfg.get('clip_range', 0.2)),
                 n_epochs=int(rl_cfg.get('n_epochs', 10)),
+                use_sde=bool(rl_cfg.get('use_sde', False)),
+                sde_sample_freq=int(rl_cfg.get('sde_sample_freq', -1)),
                 policy_kwargs=policy_kwargs,
                 tensorboard_log=tb_log_dir,
                 seed=seed,
                 verbose=1,
             )
+            if rl_cfg.get('target_kl', None) is not None:
+                ppo_kwargs['target_kl'] = float(rl_cfg['target_kl'])
+            return PPO(policy_cls, train_env, **ppo_kwargs)
         else:
             a2c_n_steps = int(rl_cfg.get('a2c_n_steps', 64))
             a2c_lr = float(learning_rate)
@@ -419,6 +424,9 @@ def train():
         obs_inv_scale=env.obs_inv_scale,
         fast_tanh=use_fast_tanh,
         obs_mode=env.obs_mode,
+        pos_int_limit=env.pos_int_limit,
+        pos_int_freeze_deg=math.degrees(env.pos_int_freeze_rad),
+        ts=env.Ts,
     )
     evaluator = PolicyEvaluator(config)
 
@@ -517,10 +525,16 @@ def train():
                 model.policy.log_std.data.fill_(float(args.init_log_std))
         print(f"[Init] Đã nạp Actor từ {args.init_weights} và đặt log_std={args.init_log_std:.2f}.")
 
+    def _sync_policy_meta(pol):
+        pol.fast_tanh = use_fast_tanh
+        pol.obs_inv_scale = env.obs_inv_scale
+        pol.obs_mode = env.obs_mode
+        pol.pos_int_limit = env.pos_int_limit
+        pol.pos_int_freeze_deg = math.degrees(env.pos_int_freeze_rad)
+        pol.ts = env.Ts
+
     numpy_policy.load_from_sb3(model, odd_symmetric=use_odd_sym)
-    numpy_policy.fast_tanh = use_fast_tanh
-    numpy_policy.obs_inv_scale = env.obs_inv_scale
-    numpy_policy.obs_mode = env.obs_mode
+    _sync_policy_meta(numpy_policy)
 
     if use_odd_sym and not use_bias_free and algo_name in ('PPO', 'A2C'):
         zero_obs = np.zeros(obs_dim, dtype=np.float32)
@@ -551,12 +565,13 @@ def train():
         gains = summary.get('linearized_gains') or {}
         kd_eff = gains.get('kd_effective_dps', 0.0)
         kp_deg = gains.get('kp_pwm_per_deg', 0.0)
+        ki_txt = f", Ki_x={gains['ki_x_pwm_per_cm_s']:.2f}" if 'ki_x_pwm_per_cm_s' in gains else ""
         hf_pwm = summary.get('mean_hf_pwm_rms', 0.0)
         return (
             f"[{step_label}] Ngã: {summary['fall_count']}/{summary['total_runs']} ({summary['fall_rate_pct']:.1f}%) | "
             f"Giữ VT: {summary['hold_count']}/{summary['total_runs']} | "
             f"Final X: {summary['mean_final_x_m']*100:.2f}cm | Settle: {settle_str} | "
-            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}"
+            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}{ki_txt}"
         )
 
     step0_cand_path = None
@@ -597,9 +612,7 @@ def train():
         def _on_step(self) -> bool:
             if self.n_calls % self.eval_freq == 0:
                 numpy_policy.load_from_sb3(self.model, odd_symmetric=use_odd_sym)
-                numpy_policy.fast_tanh = use_fast_tanh
-                numpy_policy.obs_inv_scale = env.obs_inv_scale
-                numpy_policy.obs_mode = env.obs_mode
+                _sync_policy_meta(numpy_policy)
 
                 summary = evaluator.evaluate(numpy_policy, quick_eval=True)
                 rank_key = (summary['ranking_key'], self.num_timesteps)
@@ -611,6 +624,8 @@ def train():
                     gains = summary.get('linearized_gains') or {}
                     self.logger.record("eval_quick/kp_pwm_per_deg", gains.get('kp_pwm_per_deg', 0.0))
                     self.logger.record("eval_quick/kd_effective_dps", gains.get('kd_effective_dps', 0.0))
+                    if 'ki_x_pwm_per_cm_s' in gains:
+                        self.logger.record("eval_quick/ki_x_pwm_per_cm_s", gains.get('ki_x_pwm_per_cm_s', 0.0))
 
                 if self.verbose > 0:
                     print("\n" + _fmt_eval_line(f"Eval @ Step {self.num_timesteps}", summary))
@@ -663,9 +678,7 @@ def train():
     final_step = int(model.num_timesteps)
     model.save(final_sb3_path)
     numpy_policy.load_from_sb3(model, odd_symmetric=use_odd_sym)
-    numpy_policy.fast_tanh = use_fast_tanh
-    numpy_policy.obs_inv_scale = env.obs_inv_scale
-    numpy_policy.obs_mode = env.obs_mode
+    _sync_policy_meta(numpy_policy)
     numpy_policy.save_weights(final_npz_path)
     export_sb3_c_header(numpy_policy, final_hdr_path)
     print(f"\n[Checkpoint] Đã lưu model cuối (step {final_step}) sang: {final_npz_path} & {final_hdr_path}")

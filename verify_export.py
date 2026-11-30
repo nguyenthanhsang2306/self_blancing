@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import copy
+import math
 import shutil
 import argparse
 import tempfile
@@ -81,7 +82,7 @@ def simulate_c_inference(policy, *vec_args):
     return action, pwm
 
 
-def build_raw_step_vec(input_dim, ctrl_hist, theta, dtheta, x, v, v_ref=0.0):
+def build_raw_step_vec(input_dim, ctrl_hist, theta, dtheta, x, v, v_ref=0.0, obs_mode=None):
     """Xây dựng vector đầu vào thô (chưa scale) đúng theo struct RL_SB3_Controller_t trong C."""
     if input_dim == 9:
         return np.array([
@@ -91,6 +92,11 @@ def build_raw_step_vec(input_dim, ctrl_hist, theta, dtheta, x, v, v_ref=0.0):
             ctrl_hist['prev_action'],
         ], dtype=np.float32)
     if input_dim == 7:
+        if str(obs_mode or "").lower() == "7d_int":
+            return np.array([
+                theta, dtheta, x, v, ctrl_hist.get('pos_int', 0.0),
+                ctrl_hist['prev_action'], ctrl_hist['prev_action2'],
+            ], dtype=np.float32)
         return np.array([
             theta, dtheta, x, v, v_ref,
             ctrl_hist['prev_action'], ctrl_hist['prev_action2'],
@@ -103,10 +109,26 @@ def build_raw_step_vec(input_dim, ctrl_hist, theta, dtheta, x, v, v_ref=0.0):
     return np.array([theta, dtheta, x, v], dtype=np.float32)
 
 
+def _update_pos_int_f32(ctrl_hist, theta, x, policy):
+    th_f = np.float32(theta)
+    x_f = np.float32(x)
+    freeze_rad = np.float32(math.radians(float(getattr(policy, 'pos_int_freeze_deg', 3.5))))
+    if abs(float(th_f)) <= float(freeze_rad):
+        ts_f = np.float32(float(getattr(policy, 'ts', 0.005)))
+        lim_f = np.float32(float(getattr(policy, 'pos_int_limit', 0.40)))
+        nxt = np.float32(np.float32(ctrl_hist.get('pos_int', 0.0)) + np.float32(x_f * ts_f))
+        if nxt > lim_f:
+            nxt = lim_f
+        elif nxt < -lim_f:
+            nxt = np.float32(-lim_f)
+        ctrl_hist['pos_int'] = float(nxt)
+
+
 def simulate_c_step_si(policy, ctrl_hist, theta, dtheta, x, v, v_ref=0.0):
     """Mô phỏng đầy đủ RL_SB3_Step trong C nhận biến SI, nhân RL_SB3_OBS_INV_SCALE và cập nhật lịch sử."""
     in_dim = int(policy.input_dim)
-    raw_vec = build_raw_step_vec(in_dim, ctrl_hist, theta, dtheta, x, v, v_ref=v_ref)
+    obs_mode = getattr(policy, 'obs_mode', None)
+    raw_vec = build_raw_step_vec(in_dim, ctrl_hist, theta, dtheta, x, v, v_ref=v_ref, obs_mode=obs_mode)
     inv_s = np.asarray(getattr(policy, 'obs_inv_scale', np.ones(in_dim, dtype=np.float32)), dtype=np.float32)
     scaled_vec = (raw_vec * inv_s).astype(np.float32)
     action, pwm = simulate_c_inference(policy, scaled_vec)
@@ -116,6 +138,8 @@ def simulate_c_step_si(policy, ctrl_hist, theta, dtheta, x, v, v_ref=0.0):
     ctrl_hist['prev_v'] = float(v)
     ctrl_hist['prev_action2'] = ctrl_hist['prev_action']
     ctrl_hist['prev_action'] = float(action)
+    if in_dim == 7 and str(obs_mode or "").lower() == "7d_int":
+        _update_pos_int_f32(ctrl_hist, theta, x, policy)
     return action, pwm
 
 
@@ -127,6 +151,10 @@ def parse_c_header(header_path):
     def _extract_define(name, default=0):
         m = re.search(rf"#define\s+{name}\s+(\d+)", text)
         return int(m.group(1)) if m else default
+
+    def _extract_float_define(name, default=0.0):
+        m = re.search(rf"#define\s+{name}\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)f?", text)
+        return float(m.group(1)) if m else default
 
     def _extract_array(name):
         m = re.search(rf"{name}\b[^=]*=\s*\{{(.*?)\}};", text, flags=re.DOTALL)
@@ -142,6 +170,10 @@ def parse_c_header(header_path):
     bias_free = bool(_extract_define("RL_SB3_BIAS_FREE", 0))
     output_tanh = bool(_extract_define("RL_SB3_OUTPUT_TANH", 0))
     fast_tanh = bool(_extract_define("RL_SB3_FAST_TANH", 0))
+    obs_mode_int = bool(_extract_define("RL_SB3_OBS_MODE_INT", 0))
+    ts_val = _extract_float_define("RL_SB3_TS", 0.005)
+    int_limit = _extract_float_define("RL_SB3_INT_LIMIT", 0.40)
+    int_freeze_rad = _extract_float_define("RL_SB3_INT_FREEZE_RAD", math.radians(3.5))
 
     if re.search(r"RL_SB3_OBS_INV_SCALE\b", text):
         obs_inv_scale = _extract_array("RL_SB3_OBS_INV_SCALE").reshape(in_dim)
@@ -157,6 +189,10 @@ def parse_c_header(header_path):
         output_activation="tanh" if output_tanh else "clip",
         obs_inv_scale=obs_inv_scale,
         fast_tanh=fast_tanh,
+        obs_mode="7d_int" if obs_mode_int else None,
+        pos_int_limit=int_limit,
+        pos_int_freeze_deg=math.degrees(int_freeze_rad),
+        ts=ts_val,
     )
     pol.w1 = _extract_array("RL_SB3_W1").reshape(h1_dim, in_dim)
     pol.w2 = _extract_array("RL_SB3_W2").reshape(h2_dim, h1_dim)
@@ -365,13 +401,13 @@ def verify_policy_parity(policy, label, sb3_model=None, header_path=None):
         ]
 
         compiled_c_out = run_compiled_c_sequence(header_path, seq_states)
-        np_hist = {'prev_theta': 0.0, 'prev_dtheta': 0.0, 'prev_x': 0.0, 'prev_v': 0.0, 'prev_action': 0.0, 'prev_action2': 0.0}
-        c_hist = {'prev_theta': 0.0, 'prev_dtheta': 0.0, 'prev_x': 0.0, 'prev_v': 0.0, 'prev_action': 0.0, 'prev_action2': 0.0}
+        np_hist = {'prev_theta': 0.0, 'prev_dtheta': 0.0, 'prev_x': 0.0, 'prev_v': 0.0, 'pos_int': 0.0, 'prev_action': 0.0, 'prev_action2': 0.0}
+        c_hist = {'prev_theta': 0.0, 'prev_dtheta': 0.0, 'prev_x': 0.0, 'prev_v': 0.0, 'pos_int': 0.0, 'prev_action': 0.0, 'prev_action2': 0.0}
         max_seq_err = 0.0
         max_compiled_err = 0.0
 
         for step_idx, (th, dth, xx, vv) in enumerate(seq_states):
-            raw_vec = build_raw_step_vec(in_dim, np_hist, th, dth, xx, vv, v_ref=0.0)
+            raw_vec = build_raw_step_vec(in_dim, np_hist, th, dth, xx, vv, v_ref=0.0, obs_mode=policy.obs_mode)
             scaled_vec = (raw_vec * policy.obs_inv_scale).astype(np.float32)
             act_n = policy.forward(scaled_vec)
             act_c, _ = simulate_c_step_si(header_policy, c_hist, th, dth, xx, vv, v_ref=0.0)
@@ -389,6 +425,8 @@ def verify_policy_parity(policy, label, sb3_model=None, header_path=None):
             np_hist['prev_v'] = float(vv)
             np_hist['prev_action2'] = np_hist['prev_action']
             np_hist['prev_action'] = float(act_n)
+            if in_dim == 7 and str(getattr(policy, 'obs_mode', '') or '').lower() == '7d_int':
+                _update_pos_int_f32(np_hist, th, xx, policy)
 
         print(f"  Sequence {in_dim}D rollout max Numpy<->C_sim Err: {max_seq_err:.2e}")
         if compiled_c_out is not None:
@@ -503,6 +541,16 @@ def verify():
             obs_inv_scale=v2_inv_scale, fast_tanh=True, obs_mode="6d",
         )
         errs.append(verify_policy_parity(v2_sac, "v2_6d_32x32_bias_free_sac_fast_tanh"))
+
+        # 3. Kiến trúc v3 7D_int [32, 32] Bias-Free Single-Pass + Fast Padé Tanh + Integral State
+        v3_inv_scale = np.array([1.0 / 0.35, 1.0 / 5.0, 1.0 / 0.20, 1.0 / 0.40, 1.0 / 0.35, 1.0, 1.0], dtype=np.float32)
+        v3_ppo = NumpyMLPPolicy(
+            input_dim=7, hidden_dims=(32, 32), output_dim=1,
+            odd_symmetric=False, bias_free=True, output_activation="clip",
+            obs_inv_scale=v3_inv_scale, fast_tanh=True, obs_mode="7d_int",
+            pos_int_limit=0.40, pos_int_freeze_deg=3.5, ts=0.005,
+        )
+        errs.append(verify_policy_parity(v3_ppo, "v3_7d_int_32x32_bias_free_ppo_fast_tanh"))
 
         max_err = max(errs)
 

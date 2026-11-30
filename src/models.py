@@ -42,6 +42,9 @@ class NumpyMLPPolicy:
         obs_inv_scale=None,
         fast_tanh=False,
         obs_mode=None,
+        pos_int_limit=0.40,
+        pos_int_freeze_deg=3.5,
+        ts=0.005,
     ):
         self.input_dim = int(input_dim)
         self.h1_dim = int(hidden_dims[0])
@@ -52,6 +55,9 @@ class NumpyMLPPolicy:
         self.output_activation = str(output_activation).lower()
         self.fast_tanh = bool(fast_tanh)
         self.obs_mode = obs_mode
+        self.pos_int_limit = float(pos_int_limit)
+        self.pos_int_freeze_deg = float(pos_int_freeze_deg)
+        self.ts = float(ts)
 
         if obs_inv_scale is not None:
             arr_s = np.asarray(obs_inv_scale, dtype=np.float32).flatten()
@@ -135,7 +141,7 @@ class NumpyMLPPolicy:
             kx_cm += float(grads_si[6] * 0.01)
             kv_mps += float(grads_si[7])
 
-        return {
+        res = {
             "action_at_zero": float(a0),
             "pwm_at_zero": float(a0 * scale_pwm),
             "kp_pwm_per_deg": kp_deg,
@@ -145,6 +151,9 @@ class NumpyMLPPolicy:
             "kx_pwm_per_cm": kx_cm,
             "kv_pwm_per_mps": kv_mps,
         }
+        if str(self.obs_mode or "").lower() == "7d_int" and self.input_dim == 7:
+            res["ki_x_pwm_per_cm_s"] = float(grads_si[4] * 0.01)
+        return res
 
     def load_from_sb3(self, model, odd_symmetric=None):
         """Trích xuất trọng số Actor từ Stable-Baselines3 (PPO, A2C, SAC, TD3)."""
@@ -230,6 +239,9 @@ class NumpyMLPPolicy:
             fast_tanh=np.bool_(self.fast_tanh),
             obs_inv_scale=np.asarray(self.obs_inv_scale, dtype=np.float32),
             obs_mode=np.str_(self.obs_mode if self.obs_mode is not None else ""),
+            pos_int_limit=np.float32(self.pos_int_limit),
+            pos_int_freeze_deg=np.float32(self.pos_int_freeze_deg),
+            ts=np.float32(self.ts),
         )
 
     def load_weights(self, path):
@@ -254,6 +266,9 @@ class NumpyMLPPolicy:
                 self.obs_inv_scale = np.ones(self.input_dim, dtype=np.float32)
             obs_m = str(data['obs_mode']) if 'obs_mode' in data else ""
             self.obs_mode = obs_m if obs_m else None
+            self.pos_int_limit = float(data['pos_int_limit']) if 'pos_int_limit' in data else 0.40
+            self.pos_int_freeze_deg = float(data['pos_int_freeze_deg']) if 'pos_int_freeze_deg' in data else 3.5
+            self.ts = float(data['ts']) if 'ts' in data else 0.005
         else:
             d = data.item()
             self.w1 = d['w1'].astype(np.float32)
@@ -271,6 +286,9 @@ class NumpyMLPPolicy:
             self.fast_tanh = bool(d.get('fast_tanh', False))
             self.obs_inv_scale = np.asarray(d.get('obs_inv_scale', np.ones(self.input_dim)), dtype=np.float32)
             self.obs_mode = d.get('obs_mode', None)
+            self.pos_int_limit = float(d.get('pos_int_limit', 0.40))
+            self.pos_int_freeze_deg = float(d.get('pos_int_freeze_deg', 3.5))
+            self.ts = float(d.get('ts', 0.005))
 
 
 class CascadePIDBaselinePolicy:
@@ -298,6 +316,9 @@ class CascadePIDBaselinePolicy:
         obs_inv_scale=None,
         use_com_state=False,
         com_height_m=0.0329,
+        kp2_thresh_deg=0.0,
+        kp2_mult=1.0,
+        pos_int_freeze_deg=0.0,
     ):
         self.kp_angle = float(kp_angle)
         self.ki_angle = float(ki_angle)
@@ -315,6 +336,9 @@ class CascadePIDBaselinePolicy:
         self.obs_inv_scale = obs_inv_scale
         self.use_com_state = bool(use_com_state)
         self.com_height_m = float(com_height_m)
+        self.kp2_thresh_deg = float(kp2_thresh_deg)
+        self.kp2_mult = float(kp2_mult)
+        self.pos_int_freeze_deg = float(pos_int_freeze_deg)
         self.reset()
 
     def reset(self):
@@ -350,9 +374,10 @@ class CascadePIDBaselinePolicy:
             self.pos_counter = 0
             dt_p = self.ts * self.pos_loop_divider
             if self.ki_pos > 1e-6:
-                self.pos_integral += x_ctrl * dt_p
-                max_int = self.pos_int_limit_deg / self.ki_pos
-                self.pos_integral = float(np.clip(self.pos_integral, -max_int, max_int))
+                if self.pos_int_freeze_deg <= 0.0 or abs(theta_deg) <= self.pos_int_freeze_deg:
+                    self.pos_integral += x_ctrl * dt_p
+                    max_int = self.pos_int_limit_deg / self.ki_pos
+                    self.pos_integral = float(np.clip(self.pos_integral, -max_int, max_int))
             else:
                 self.pos_integral = 0.0
             tref = -(self.kp_pos * x_ctrl + self.ki_pos * self.pos_integral + self.kd_pos * v_ctrl)
@@ -362,10 +387,15 @@ class CascadePIDBaselinePolicy:
 
         # Vòng trong 200 Hz giữ góc nghiêng
         err_deg = theta_deg - self.theta_ref_filt
+        p_term = self.kp_angle * err_deg
+        if self.kp2_mult > 1.0 and abs(err_deg) > self.kp2_thresh_deg:
+            p_term += self.kp_angle * (self.kp2_mult - 1.0) * math.copysign(
+                abs(err_deg) - self.kp2_thresh_deg, err_deg
+            )
         if self.ki_angle > 1e-6:
             self.angle_integral += err_deg * self.ts
             self.angle_integral = float(np.clip(self.angle_integral, -20.0, 20.0))
-        pwm = self.kp_angle * err_deg + self.ki_angle * self.angle_integral + self.kd_angle * dtheta_dps
+        pwm = p_term + self.ki_angle * self.angle_integral + self.kd_angle * dtheta_dps
 
         action = pwm / (self.max_pwm * self.ppo_boost)
         return float(np.clip(action, -1.0, 1.0))

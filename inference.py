@@ -60,6 +60,9 @@ def _build_baseline_pid(config, env):
         obs_inv_scale=env.obs_inv_scale,
         use_com_state=bool(pid_cfg.get('use_com_state', False)),
         com_height_m=float(pid_cfg.get('com_height_m', env.l_nom)),
+        kp2_thresh_deg=float(pid_cfg.get('kp2_thresh_deg', 0.0)),
+        kp2_mult=float(pid_cfg.get('kp2_mult', 1.0)),
+        pos_int_freeze_deg=float(pid_cfg.get('pos_int_freeze_deg', 0.0)),
     )
 
 
@@ -77,6 +80,7 @@ def run_inference():
     parser.add_argument("--report-out", type=str, default=None, help="Optional Markdown file path to save report")
     parser.add_argument("--kick", type=float, default=0.0, help="External disturbance force in Newtons (default: 0.0)")
     parser.add_argument("--angle", type=float, default=None, help="Specific initial pitch angle in degrees")
+    parser.add_argument("--zero-offset", type=float, default=0.0, help="Artificial ZERO calibration offset in degrees for single-run test")
     parser.add_argument("--duration", type=float, default=10.0, help="Simulation duration in seconds (default: 10.0s)")
     parser.add_argument("--eval-matrix", action="store_true", help="Run full 98-scenario evaluation matrix")
     parser.add_argument("--symmetric", action="store_true", help="Force odd-symmetric inference")
@@ -243,6 +247,8 @@ def run_inference():
     reset_opts = {'v_bat': config['robot_physics'].get('V_bat', 7.4), 'fixed_physics': True}
     if args.angle is not None:
         reset_opts['init_theta_deg'] = args.angle
+    if abs(args.zero_offset) > 1e-9:
+        reset_opts['zero_offset_deg'] = float(args.zero_offset)
 
     obs, _ = env.reset(seed=42, options=reset_opts)
 
@@ -312,6 +318,8 @@ def run_inference():
     print(f"  RMS PWM / RMS ΔPWM          : {rms_pwm:.1f} / {rms_dpwm:.1f}")
     print(f"  Phổ rung 8–30 Hz (HF PWM)   : {hf_pwm_rms:.1f}")
     print(f"  Độ lợi tại gốc (Kp / Kd)    : {gains['kp_pwm_per_deg']:.2f} PWM/° | {gains['kd_effective_dps']:.2f} PWM/(°/s)")
+    if 'ki_x_pwm_per_cm_s' in gains:
+        print(f"  Độ lợi tích phân (Ki_x)     : {gains['ki_x_pwm_per_cm_s']:.2f} PWM/(cm·s)")
     print(f"  Độ trễ suy luận Python TB   : {avg_lat:.2f} µs (Cực đại: {max_lat:.2f} µs)")
     print("---------------------------------------------------------")
 
