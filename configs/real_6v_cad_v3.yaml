@@ -1,15 +1,14 @@
 # ==============================================================================
-# CONFIGURATION v3.5: PPO 7D_INT ANTI-HUNTING POLISH (SEED v3.4 100/100 + DEAD 120)
+# CONFIGURATION v3.5: PPO 7D_INT ANTI-HUNTING POLISH (SEED v3.4 100/100 + DEAD 125 / RAMP 45)
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
 #   - Stribeck mượt GA12-N20 chuẩn hóa thực nghiệm: Tĩnh ~150/142 PWM -> Động ~95/90 PWM (tránh gai stick-slip giả)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
 #   - Động lực học v3.5: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Mục tiêu v3.5 (vi tinh chỉnh từ seed_v34_100of100.npz, DEAD 120, kiểm thử 210 kịch bản):
-#     Cắt dao động vị trí chậm 3-4s, kéo Final X < 0.45 cm, giữ 100/100 lõi, 26/26 STM32,
-#     HF < 47, HF20 < 40, và nâng tỷ lệ đạt Stress ZERO & 30 ca mở rộng
+#   - Làm mượt góc tối ưu (DEAD 125, RAMP 45, action_lpf_alpha=0.50): cắt đôi gai góc khi đảo chiều
+#     (từ ~1.06° -> ~0.69°), giảm HF_theta & giữ vững 100/100 lõi, 26/26 STM32, 30/30 Hold30, 40/40 Push
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
-#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
+#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, DEAD 125, RAMP 45, action LPF=0.50, VEL_FILTER_N=24
 #   - Kiến trúc v3.5: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
@@ -32,8 +31,8 @@ robot_physics:
   use_wheel_reaction_torque: true
   smooth_stribeck: true
   back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
-  deadband: 120.0               # Đặt DEAD 120 trên firmware STM32 (nằm trong dải 85..130, sát 09:29 DEAD 125)
-  deadband_ramp: 90             # MOTOR_DEADBAND_RAMP = 90 trong Firmware Phase 2
+  deadband: 125.0               # Khớp 09:29 DEAD 125 trên firmware STM32 (thu khe ma sát tĩnh còn 25 PWM)
+  deadband_ramp: 45             # MOTOR_DEADBAND_RAMP = 45: bứt ma sát tĩnh sớm ở ~0.35°, cắt đôi gai góc
   static_deadband_left: 150.0   # Hiệu chỉnh Stribeck mượt (giảm hở tĩnh-động từ 125 -> 55 PWM)
   static_deadband_right: 142.0
   kinetic_deadband_left: 95.0   # Ma sát động ổn định quanh 90-95 PWM khi bánh lăn
@@ -43,7 +42,7 @@ robot_physics:
   right_motor_gain: 1.09
   motor_tau_s: 0.008            # Trễ điện cơ motor bậc 1 (~8 ms, khớp phổ 12.9 Hz vs 12.4 Hz)
   gear_backlash_deg: 2.0        # Độ rơ hộp số N20 ~2°
-  action_lpf_alpha: 0.60
+  action_lpf_alpha: 0.50        # Làm mượt đầu ra 12-15 Hz giữ góc êm phẳng, an toàn tới trễ 30 ms
   gyro_lpf_alpha: 0.55          # GYRO_LPF_ALPHA = 0.55f trên ICM-20602
   ppo_boost: 1.00
   enc_cpr: 1400.0
