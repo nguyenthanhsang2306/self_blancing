@@ -1,11 +1,16 @@
 # ==============================================================================
-# CONFIGURATION v2.3 (SAC ANTI-CHATTER): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80)
-# Đồng bộ 100% vật lý, DR, baseline PID và bộ đánh giá 98 ca với real_6v_cad_v2.yaml,
-# dùng obs_scale[2]=0.20, w_pos=4.0, zero_offset/slope=±0.35°, buffer_size=100000 & phạt mượt 3.5/2.5/1.5.
+# CONFIGURATION v2.3 (A2C): REAL HARDWARE 09:29 SYNC (DEAD=125, RAMP=80, 6.0V, ICM-20602)
+# Calibrated from Khung_Frame.step & real logs (TONG_HOP_CONG_VIEC.md Sec 17.2, 17.5, 17.6):
+#   - M = 0.350 kg, l = 0.0329 m, J = 0.00070 kg*m^2, r = 0.022 m, 1400 CPR
+#   - Exact 2-wheel reaction torque (-F_motor * r) & smooth Stribeck stiction
+#   - GA12-N20 @ 6.0V: PWM ~ 135*sgn(v) + 2600*v + 250*a (v_max ~ 0.327 m/s)
+#   - Firmware sync: deadband = 125, deadband_ramp = 80, vel_filter_n = 16, gyro_lpf_alpha = 0.55
+#   - Baseline 09:29 Cascade PID: PID 115/0/5.5, PPID 10/1.0/24 (CoM), Tref LPF = 0.35
+#   - Architecture: 6D [theta, dtheta, x, v, a_{t-1}, a_{t-2}] -> [32, 32] Bias-Free + Pade7 Tanh
 # ==============================================================================
 
 system:
-  experiment_name: "sb3_balancing_robot_real_6v_cad_v2_sac"
+  experiment_name: "sb3_balancing_robot_real_6v_cad_v2_a2c"
   seed: 42
   device: "auto"
   output_dir: "outputs"
@@ -21,9 +26,9 @@ robot_physics:
   V_bat: 6.0
   use_wheel_reaction_torque: true
   smooth_stribeck: true
-  back_emf_v_per_mps: 18.0
-  deadband: 125.0
-  deadband_ramp: 80
+  back_emf_v_per_mps: 18.0      # v_max ~ 0.327 m/s dưới tải tại 6.0V (khớp PWM ≈ 135 sgn(v) + 2600 v)
+  deadband: 125.0               # DEFAULT_DEADBAND chốt thực nghiệm 09:29
+  deadband_ramp: 80             # MOTOR_DEADBAND_RAMP = 80 (độ dốc tuyến tính 2.5625x quanh 0)
   static_deadband_left: 145.0
   static_deadband_right: 135.0
   kinetic_deadband_left: 105.0
@@ -31,24 +36,24 @@ robot_physics:
   stiction_vel_mps: 0.008
   left_motor_gain: 0.91
   right_motor_gain: 1.09
-  motor_tau_s: 0.012
-  gear_backlash_deg: 2.0
+  motor_tau_s: 0.012            # Trễ điện cơ motor bậc 1 (~12 ms)
+  gear_backlash_deg: 2.0        # Độ rơ hộp số N20 ~2°
   action_lpf_alpha: 0.60
-  gyro_lpf_alpha: 0.55
+  gyro_lpf_alpha: 0.55          # Đồng bộ GYRO_LPF_ALPHA = 0.55f trên ICM-20602
   ppo_boost: 1.00
   enc_cpr: 1400.0
   pos_loop_divider: 4
-  vel_filter_n: 16.0
+  vel_filter_n: 16.0            # Đồng bộ VEL_FILTER_N = 16 trong Project_self_tuning / Project_Motion
   Ts: 0.005
   max_pwm: 999.0
-  latency_steps: 2
-  emf_ff_pwm_per_mps: 0.0
+  latency_steps: 2              # Trễ danh định 10 ms (2 chu kỳ)
+  emf_ff_pwm_per_mps: 0.0       # Giữ 0 cho cân bằng đứng yên; RL tự học qua quan sát v
 
 gym_env:
-  obs_mode: "6d"
+  obs_mode: "6d"                # [theta, dtheta, x, v, prev_action, prev_action2]
   obs_scale: [0.35, 5.0, 0.20, 0.40, 1.0, 1.0]
   action_mode: "continuous"
-  max_episode_steps: 1600
+  max_episode_steps: 1600       # 8.0 giây @ 200 Hz
   fall_angle_deg: 15.0
   position_limit_m: 1.0
   target_position: 0.0
@@ -62,11 +67,11 @@ domain_randomization:
   mass_range: [0.32, 0.39]
   com_height_range: [0.030, 0.036]
   inertia_scale_range: [0.85, 1.15]
-  slope_range_deg: [-0.35, 0.35]
-  zero_offset_range_deg: [-0.35, 0.35]
+  slope_range_deg: [-0.35, 0.35] # Khớp độ lệch sàn thực tế, tránh xung đột với giữ vị trí |x| <= 2 cm ở mạng 6D không tích phân
+  zero_offset_range_deg: [-0.35, 0.35] # Khớp sai số hiệu chuẩn ZERO = 6.82° ± 0.02° thực tế; stress test vẫn kiểm tra ±1.0°
   friction_range: [0.04, 0.07]
   battery_voltage_range: [5.6, 6.4]
-  latency_steps_range: [1, 5]
+  latency_steps_range: [1, 5]   # Ngẫu nhiên hóa trễ 5–25 ms
   motor_tau_range: [0.008, 0.020]
   back_emf_scale_range: [0.85, 1.15]
   deadband_phys_scale_range: [0.85, 1.15]
@@ -81,38 +86,38 @@ reward_weights:
   sigma_theta_deg: 4.0
   sigma_pos_m: 0.035
   w_theta: 28.0
-  w_dtheta: 1.60
+  w_dtheta: 1.60                # Cho phép Kd_eff ~ 6-9 PWM/(°/s) để đỡ cú đẩy mạnh hơn nhưng vẫn < 12
   w_pos: 4.0
   w_vel: 2.00
-  w_action: 0.025
-  w_action_diff: 3.50           # Cân bằng triệt rung 8–10 Hz mà không bó cứng quá mức
-  w_action_jerk: 2.50
-  w_pwm_diff: 1.50
+  w_action: 0.015
+  w_action_diff: 2.00
+  w_action_jerk: 1.50
+  w_pwm_diff: 1.20
   fall_penalty: 100.0
 
 rl_training:
-  algorithm: "SAC"
+  algorithm: "A2C"
   net_arch: [32, 32]
-  bias_free: true
+  bias_free: true               # Đối xứng lẻ nội tại CHỈ 1 LƯỢT FORWARD
   odd_symmetric: false
-  fast_tanh: true
-  offpolicy_n_envs: 4
-  total_timesteps: 300000
+  fast_tanh: true               # Padé bậc 7 khớp bit-exact với C
+  n_envs: 8
+  total_timesteps: 700000
   learning_rate: 0.0003
   gamma: 0.99
-  buffer_size: 100000
-  learning_starts: 4000
-  batch_size: 256
-  tau: 0.005
-  train_freq: 1
-  gradient_steps: 1
-  ent_coef: "auto"
-  target_entropy: "auto"
+  batch_size: 128
+  n_steps: 512
+  a2c_n_steps: 64               # Tránh A2C dùng nhầm n_steps=512 của PPO & ổn định RMSprop
+  a2c_learning_rate: 0.00015
+  a2c_ent_coef: 0.0001
+  a2c_gae_lambda: 0.95
+  a2c_normalize_advantage: true
+  ent_coef: 0.0005
   eval_freq: 25000
 
 curriculum:
   - name: "stage1_balance"
-    timesteps: 80000
+    timesteps: 150000
     learning_rate: 0.0003
     env_overrides:
       gym_env:
@@ -125,7 +130,7 @@ curriculum:
         latency_steps_range: [1, 2]
         gyro_bias_range_dps: [0.0, 0.0]
   - name: "stage2_motor_delay"
-    timesteps: 110000
+    timesteps: 250000
     learning_rate: 0.0002
     env_overrides:
       gym_env:
@@ -138,7 +143,7 @@ curriculum:
         zero_offset_range_deg: [-0.20, 0.20]
         latency_steps_range: [1, 4]
   - name: "stage3_full_dr"
-    timesteps: 110000
+    timesteps: 300000
     learning_rate: 0.0001
     env_overrides: {}
 
@@ -163,9 +168,9 @@ evaluation:
   long_kick: 0.40
   hold_angle_deg: 1.0
   hold_pos_m: 0.020
-  stress_delays: [2, 4, 6]
+  stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
   stress_zero_offsets_deg: [-1.0, 1.0]
-  max_kd_dps: 12.0
+  max_kd_dps: 12.0              # Chặn các model tự học Kd cao gây limit cycle 15 Hz
   max_hf_pwm_rms: 100.0
 
 export:
