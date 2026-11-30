@@ -86,6 +86,9 @@ class PolicyEvaluator:
         self.max_hf_pwm_rms = eval_cfg.get('max_hf_pwm_rms', None)
         if self.max_hf_pwm_rms is not None:
             self.max_hf_pwm_rms = float(self.max_hf_pwm_rms)
+        self.gate_20ms_hf = bool(eval_cfg.get('gate_20ms_hf', False))
+        default_hf_20ms = self.max_hf_pwm_rms if self.max_hf_pwm_rms is not None else 100.0
+        self.max_hf_20ms_rms = float(eval_cfg.get('max_hf_20ms_rms', default_hf_20ms))
 
     def compute_hold_metrics(self, t_hist, theta_hist, x_hist, fallen, duration):
         """
@@ -321,6 +324,22 @@ class PolicyEvaluator:
             if abs(float(linearized_gains.get('kd_effective_dps', 0.0))) > self.max_kd_dps:
                 smooth_ok = False
 
+        hf_20ms_max = None
+        fall_20ms = False
+        if self.gate_20ms_hf and policy is not None:
+            r_neg = self.evaluate_single_run(
+                policy, -3.0, 0.0, self.nominal_vbat,
+                duration=8.0, eval_seed=6511, latency_steps=4,
+            )
+            r_pos = self.evaluate_single_run(
+                policy, +3.0, 0.0, self.nominal_vbat,
+                duration=8.0, eval_seed=6512, latency_steps=4,
+            )
+            hf_20ms_max = max(float(r_neg['hf_pwm_rms']), float(r_pos['hf_pwm_rms']))
+            fall_20ms = bool(r_neg['fallen'] or r_pos['fallen'])
+            if fall_20ms or hf_20ms_max > self.max_hf_20ms_rms:
+                smooth_ok = False
+
         ranking_key = (
             1 if smooth_ok else 0,
             -overall['fall_count'],
@@ -334,6 +353,8 @@ class PolicyEvaluator:
         return {
             **overall,
             'smooth_ok': smooth_ok,
+            'hf_20ms_max': hf_20ms_max,
+            'fall_20ms': fall_20ms,
             'group_summaries': group_summaries,
             'linearized_gains': linearized_gains,
             'ranking_key': ranking_key,
@@ -595,6 +616,14 @@ class PolicyEvaluator:
                 f"[{'✓' if hf_ok else '✗'}] Anti-15Hz HF_PWM (8–30 Hz): {hf_val:.1f} <= {self.max_hf_pwm_rms:.1f}"
             )
             passed = passed and hf_ok
+
+        if self.gate_20ms_hf and summary.get('hf_20ms_max') is not None:
+            hf20_val = float(summary['hf_20ms_max'])
+            hf20_ok = (not bool(summary.get('fall_20ms', False))) and (hf20_val <= self.max_hf_20ms_rms)
+            reasons.append(
+                f"[{'✓' if hf20_ok else '✗'}] Anti-20ms HF_PWM (trễ 20 ms): {hf20_val:.1f} <= {self.max_hf_20ms_rms:.1f}"
+            )
+            passed = passed and hf20_ok
 
         return passed, reasons
 

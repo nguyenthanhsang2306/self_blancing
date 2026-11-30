@@ -112,7 +112,7 @@ def init_sb3_actor_from_numpy(sb3_model, numpy_policy, torch_module):
 
 
 def select_finetune_winner(full_records, step0_full=None):
-    """Chỉ thay thế step 0 khi checkpoint mới tăng hold_count mà không tăng fall_count."""
+    """Chỉ thay thế step 0 khi checkpoint mới cải thiện thực sự mà không tụt an toàn/ngã."""
     if not full_records:
         raise ValueError("Danh sách full_records rỗng, không thể chọn checkpoint thắng.")
 
@@ -128,31 +128,50 @@ def select_finetune_winner(full_records, step0_full=None):
 
     step0_hold = int(step0_full['hold_count'])
     step0_fall = int(step0_full['fall_count'])
+    step0_smooth = bool(step0_full.get('smooth_ok', True))
+    step0_rk = step0_full['ranking_key']
+    min_hold_when_curing_smooth = max(0, step0_hold - 5)
 
-    qualifying = [
-        r for r in sorted_all
-        if r.get('step', -1) != 0
-        and int(r['full_summary']['hold_count']) > step0_hold
-        and int(r['full_summary']['fall_count']) <= step0_fall
-    ]
+    qualifying = []
+    for r in sorted_all:
+        if r.get('step', -1) == 0:
+            continue
+        fs = r['full_summary']
+        cand_hold = int(fs['hold_count'])
+        cand_fall = int(fs['fall_count'])
+        cand_smooth = bool(fs.get('smooth_ok', True))
+        if cand_fall > step0_fall:
+            continue
+
+        improves_hold = (cand_hold > step0_hold) and (cand_smooth or not step0_smooth)
+        cures_smooth = (cand_smooth and not step0_smooth) and (cand_hold >= min_hold_when_curing_smooth)
+        ties_better = (cand_hold == step0_hold) and (cand_smooth == step0_smooth) and (fs['ranking_key'] > step0_rk)
+
+        if improves_hold or cures_smooth or ties_better:
+            qualifying.append(r)
+
     if qualifying:
         winner = qualifying[0]
         others = [r for r in sorted_all if r is not winner]
         runner_up = others[0] if others else None
         ws = winner['full_summary']
+        hf20_txt = f", HF20={ws['hf_20ms_max']:.1f}" if ws.get('hf_20ms_max') is not None else ""
+        step0_hf20_txt = f", HF20={step0_full['hf_20ms_max']:.1f}" if step0_full.get('hf_20ms_max') is not None else ""
         msg = (
             f"[Guard Passed] Bản mới `{winner['label']}` vượt mốc step 0: "
-            f"Giữ VT {ws['hold_count']}/{ws['total_runs']} (> {step0_hold}), "
-            f"Ngã {ws['fall_count']}/{ws['total_runs']} (<= {step0_fall})."
+            f"Giữ VT {ws['hold_count']}/{ws['total_runs']} (mốc {step0_hold}), "
+            f"Ngã {ws['fall_count']}/{ws['total_runs']} (<= {step0_fall}), "
+            f"smooth_ok={ws.get('smooth_ok', True)}{hf20_txt} (mốc: smooth_ok={step0_smooth}{step0_hf20_txt})."
         )
         return winner, runner_up, False, msg
 
     non_zero = [r for r in sorted_all if r.get('step', -1) != 0]
     runner_up = non_zero[0] if non_zero else None
     winner = step0_rec
+    step0_hf20_txt = f", HF20={step0_full['hf_20ms_max']:.1f}" if step0_full.get('hf_20ms_max') is not None else ""
     msg = (
-        f"[Guard Active] Không có checkpoint mới nào vượt mốc step 0 "
-        f"(cần Giữ VT > {step0_hold} và Ngã <= {step0_fall}). Giữ nguyên checkpoint step 0."
+        f"[Guard Active] Không có checkpoint mới nào đạt chuẩn vượt mốc step 0 "
+        f"(mốc Giữ VT={step0_hold}, Ngã<={step0_fall}, smooth_ok={step0_smooth}{step0_hf20_txt}). Giữ nguyên checkpoint step 0."
     )
     return winner, runner_up, True, msg
 
@@ -349,6 +368,7 @@ def train():
     parser.add_argument("--algo", type=str, default=None, choices=["ppo", "sac", "td3", "a2c"], help="Override rl_training.algorithm")
     parser.add_argument("--timesteps", type=int, default=None, help="Override training timesteps")
     parser.add_argument("--learning-rate", type=float, default=None, help="Override rl_training.learning_rate")
+    parser.add_argument("--learning-rate-end", type=float, default=None, help="Optional linear-decay end LR for single-stage fine-tuning")
     parser.add_argument("--eval-freq", type=int, default=None, help="Override rl_training.eval_freq")
     parser.add_argument("--init-weights", type=str, default=None, help="Path to .npz actor checkpoint for warm-start")
     parser.add_argument("--resume-sb3", type=str, default=None, help="Path to full SB3 .zip checkpoint to resume (preserves Critic + log_std)")
@@ -511,7 +531,7 @@ def train():
             stages.append((st_name, st_cfg, st_steps, st_lr, st_lr_end))
     else:
         single_lr = float(rl_cfg['a2c_learning_rate']) if (algo_name == 'A2C' and args.learning_rate is None and 'a2c_learning_rate' in rl_cfg) else learning_rate
-        stages = [("single", config, total_timesteps, single_lr, None)]
+        stages = [("single", config, total_timesteps, single_lr, args.learning_rate_end)]
 
     # Xây dựng môi trường & model ở giai đoạn đầu
     first_name, first_cfg, first_steps, first_lr, first_lr_end = stages[0]
@@ -579,11 +599,12 @@ def train():
         kp_deg = gains.get('kp_pwm_per_deg', 0.0)
         ki_txt = f", Ki_x={gains['ki_x_pwm_per_cm_s']:.2f}" if 'ki_x_pwm_per_cm_s' in gains else ""
         hf_pwm = summary.get('mean_hf_pwm_rms', 0.0)
+        hf20_txt = f" | HF20: {summary['hf_20ms_max']:.1f}" if summary.get('hf_20ms_max') is not None else ""
         return (
             f"[{step_label}] Ngã: {summary['fall_count']}/{summary['total_runs']} ({summary['fall_rate_pct']:.1f}%) | "
             f"Giữ VT: {summary['hold_count']}/{summary['total_runs']} | "
             f"Final X: {summary['mean_final_x_m']*100:.2f}cm | Settle: {settle_str} | "
-            f"HF_PWM: {hf_pwm:.1f} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}{ki_txt}"
+            f"HF_PWM: {hf_pwm:.1f}{hf20_txt} | Kp={kp_deg:.1f}, Kd={kd_eff:.2f}{ki_txt}"
         )
 
     step0_cand_path = None
@@ -596,23 +617,32 @@ def train():
         step0_quick = evaluator.evaluate(numpy_policy, quick_eval=True)
         print(_fmt_eval_line("Init Quick Step 0", step0_quick))
         step0_full = evaluator.evaluate(numpy_policy, quick_eval=False)
-        print(_fmt_eval_line("Init Full Step 0 (98 ca)", step0_full))
+        print(_fmt_eval_line(f"Init Full Step 0 ({step0_full['total_runs']} ca)", step0_full))
         step0_gate_gaps_md = format_real_robot_gate_gaps(
             evaluator,
             step0_full,
             header_title="Mốc Step 0 — Chi tiết các ca cổng STM32 (`real_robot`)",
         )
 
-        # Warm-up Critic khi init từ .npz (khóa Actor để không làm hỏng chính sách ban đầu)
+        # Warm-up Critic khi init từ .npz (khóa Actor + log_std để không làm hỏng chính sách ban đầu)
         if algo_name in ('PPO', 'A2C') and args.critic_warmup_steps > 0:
-            print(f"[Critic Warmup] Đóng băng Actor {args.critic_warmup_steps} bước để train Critic trước...")
+            print(f"[Critic Warmup] Đóng băng Actor & log_std {args.critic_warmup_steps} bước để train Critic trước...")
             actor_params = list(model.policy.mlp_extractor.policy_net.parameters()) + list(model.policy.action_net.parameters())
+            log_std_param = getattr(model.policy, 'log_std', None)
+            log_std_was_grad = False
             for p_a in actor_params:
                 p_a.requires_grad = False
+            if isinstance(log_std_param, torch.nn.Parameter):
+                log_std_was_grad = bool(log_std_param.requires_grad)
+                log_std_param.requires_grad = False
+            model.lr_schedule = get_schedule_fn(max(2e-4, float(first_lr)))
             model.learn(total_timesteps=args.critic_warmup_steps, reset_num_timesteps=False)
             for p_a in actor_params:
                 p_a.requires_grad = True
-            print("[Critic Warmup] Đã mở khóa Actor, sẵn sàng tinh chỉnh.")
+            if isinstance(log_std_param, torch.nn.Parameter):
+                log_std_param.requires_grad = log_std_was_grad
+            model.lr_schedule = make_lr_schedule(first_lr, first_lr_end) if first_lr_end is not None else get_schedule_fn(first_lr)
+            print("[Critic Warmup] Đã mở khóa Actor & log_std, sẵn sàng tinh chỉnh.")
 
     class TopKQuickCheckpointCallback(BaseCallback):
         def __init__(self, eval_freq_steps=20000, top_k=3, verbose=1):
@@ -633,6 +663,8 @@ def train():
                     self.logger.record("eval_quick/fall_count", summary['fall_count'])
                     self.logger.record("eval_quick/hold_count", summary['hold_count'])
                     self.logger.record("eval_quick/hf_pwm_rms", summary.get('mean_hf_pwm_rms', 0.0))
+                    if summary.get('hf_20ms_max') is not None:
+                        self.logger.record("eval_quick/hf_20ms_max", float(summary['hf_20ms_max']))
                     gains = summary.get('linearized_gains') or {}
                     self.logger.record("eval_quick/kp_pwm_per_deg", gains.get('kp_pwm_per_deg', 0.0))
                     self.logger.record("eval_quick/kd_effective_dps", gains.get('kd_effective_dps', 0.0))
@@ -744,7 +776,7 @@ def train():
             'quick_summary': final_quick,
         })
 
-    top_full_n = min(len(candidates), 3)
+    top_full_n = min(len(candidates), 4 if init_np_policy is not None else 3)
     n_screen_cases = 22 + len(evaluator.quick_zero_offsets_deg)
     n_full_cases = 98 + len(evaluator.quick_zero_offsets_deg)
     print("\n" + "=" * 78)

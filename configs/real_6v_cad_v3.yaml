@@ -1,16 +1,16 @@
 # ==============================================================================
-# CONFIGURATION v3.3: PPO 7D_INT (Position Integral) + 30/11 HARDWARE CALIBRATION
+# CONFIGURATION v3.4: PPO 7D_INT GUARDED FINE-TUNE (SEED v3.1 97/100 + 20ms GATE)
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
 #   - Ma sát tĩnh chạm đất: ~167-184 PWM | Ma sát động: ~52 PWM (Stribeck mượt liên tục)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
-#   - Động lực học v3.3: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Mục tiêu v3.3 (điểm ngọt giữa v3.1 & v3.2, giữ DEAD 105 tương thích firmware):
-#     Kp ~ 115-122, Kx ~ 24-26, Ki_x ~ 5.5-6.2, Kd_eff ~ 5.0-5.8, HF_PWM < 60 @ 10/20/30 ms,
-#     giữ DR trễ [1,4]/[2,4] Stage 2-3 để diệt cộng hưởng 20 ms và lấy lại 98-100/100 ca giữ vị trí
+#   - Động lực học v3.4: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
+#   - Mục tiêu v3.4 (fine-tune có khóa chống tụt từ seed_v31_97of100.npz, giữ DEAD 105):
+#     Giữ chặt khả năng bám 97+/100, dập đỉnh cộng hưởng trễ 20 ms (HF20 <= 100),
+#     và chốt đủ 26/26 cổng STM32 (đóng nốt ca Z+1.0°)
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
 #     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, VEL_FILTER_N=24, Tref LPF=0.50, use_com_state=false
-#   - Kiến trúc v3.3: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
+#   - Kiến trúc v3.4: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
 
@@ -56,7 +56,7 @@ robot_physics:
 
 gym_env:
   obs_mode: "7d_int"            # [theta, dtheta, x, v, pos_int, prev_action, prev_action2]
-  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.22, 1.0, 1.0]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.20, 1.0, 1.0]
   pos_int_limit_ms: 0.80        # Anti-windup giới hạn |∫x dt| <= 0.80 m*s (đủ bù ZERO ±1.5°)
   pos_int_freeze_deg: 3.5       # Đóng băng tích phân khi |theta| > 3.5° (tránh windup khi bị đẩy)
   action_mode: "continuous"
@@ -92,14 +92,14 @@ reward_weights:
   r_hold_bonus: 0.25
   sigma_theta_deg: 4.0
   sigma_pos_m: 0.035
-  w_theta: 36.0
+  w_theta: 32.0
   w_dtheta: 1.35
-  w_pos: 5.2
+  w_pos: 5.5
   w_vel: 2.00
   w_action: 0.020
   w_action_diff: 3.30
   w_action_jerk: 2.30
-  w_pwm_diff: 3.00
+  w_pwm_diff: 3.20
   near_origin_vel_max: 0.0
   near_origin_pos_m: 0.04
   near_origin_theta_deg: 1.5
@@ -186,6 +186,8 @@ evaluation:
   stress_zero_offsets_deg: [-1.5, -1.0, 1.0, 1.5]
   max_kd_dps: 12.0
   max_hf_pwm_rms: 100.0
+  gate_20ms_hf: true
+  max_hf_20ms_rms: 100.0
 
 export:
   checkpoint_dir: "outputs/checkpoints"
