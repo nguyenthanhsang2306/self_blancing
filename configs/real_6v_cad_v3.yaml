@@ -1,14 +1,14 @@
 # ==============================================================================
-# CONFIGURATION v3.5: PPO 7D_INT ANTI-HUNTING POLISH (SEED v3.4 100/100 + DEAD 125 / RAMP 45)
+# CONFIGURATION v3.5: PPO 7D_INT ANTI-HUNTING POLISH (SEED v3.4 100/100 + DEAD 105 / RAMP 90)
 # Hiệu chỉnh theo log thực nghiệm 100 Hz ngày 30/11/2026 (07:30, DEAD=100, BEMF=0,
 # PID 115/2/6, PPID 14/1.8/30) và kiểm chứng chéo với 07:52 (DEAD=85) & 09:29 (DEAD=125):
 #   - Stribeck mượt GA12-N20 chuẩn hóa thực nghiệm: Tĩnh ~150/142 PWM -> Động ~95/90 PWM (tránh gai stick-slip giả)
 #   - Back-EMF: ~18.0 V/(m/s) @ 6.0V (~31.4 PWM/(cm/s), khớp định danh 17.5-19.6)
 #   - Động lực học v3.5: Km=0.35, J=0.00062, motor_tau_s=0.008, latency_steps=2, smooth_stribeck=true
-#   - Làm mượt góc tối ưu (DEAD 125, RAMP 45, action_lpf_alpha=0.50): cắt đôi gai góc khi đảo chiều
-#     (từ ~1.06° -> ~0.69°), giảm HF_theta & giữ vững 100/100 lõi, 26/26 STM32, 30/30 Hold30, 40/40 Push
+#   - Làm mượt góc & đồng bộ phần cứng (DEAD 105, RAMP 90, action_lpf_alpha=0.50): loại bỏ gai 11 Hz do RAMP 45
+#     và khớp chuẩn cấu hình PID cân bằng / Motion thực tế
 #   - Firmware Phase 2 (Project_self_BALANCING): PID 115/0/6, PPID 14/0.5/30,
-#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, DEAD 125, RAMP 45, action LPF=0.50, VEL_FILTER_N=24
+#     KP2 2.0/2.0, TLIM 5.0/5.0, BEMF 0.0, DEAD 105, RAMP 90, action LPF=0.50, VEL_FILTER_N=24
 #   - Kiến trúc v3.5: 7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}]
 #     -> [32, 32] Bias-Free + Padé-7 Tanh (tích phân đóng băng khi |theta| > 3.5°)
 # ==============================================================================
@@ -31,8 +31,8 @@ robot_physics:
   use_wheel_reaction_torque: true
   smooth_stribeck: true
   back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
-  deadband: 125.0               # Khớp 09:29 DEAD 125 trên firmware STM32 (thu khe ma sát tĩnh còn 25 PWM)
-  deadband_ramp: 45             # MOTOR_DEADBAND_RAMP = 45: bứt ma sát tĩnh sớm ở ~0.35°, cắt đôi gai góc
+  deadband: 105.0               # Đồng bộ DEAD 105 trên firmware STM32 (chuẩn cân bằng & Motion)
+  deadband_ramp: 90             # Đồng bộ MOTOR_DEADBAND_RAMP = 90 (tránh gai 11 Hz khi RAMP quá gắt)
   static_deadband_left: 150.0   # Hiệu chỉnh Stribeck mượt (giảm hở tĩnh-động từ 125 -> 55 PWM)
   static_deadband_right: 142.0
   kinetic_deadband_left: 95.0   # Ma sát động ổn định quanh 90-95 PWM khi bánh lăn
