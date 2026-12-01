@@ -82,7 +82,7 @@ domain_randomization:
   back_emf_scale_range: [0.85, 1.15]
   deadband_phys_scale_range: [0.85, 1.15]
   imu_noise_std_deg: 0.12
-  gyro_noise_std_dps: 2.00
+  gyro_noise_std_dps: 1.20
   gyro_bias_range_dps: [-0.25, 0.25]
 
 reward_weights:
