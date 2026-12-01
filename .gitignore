@@ -18,3 +18,4 @@ Simulink_Cache/
 Temp/
 .idea/
 .vscode/
+.venv/
