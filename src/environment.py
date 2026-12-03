@@ -59,7 +59,8 @@ class SelfBalancingGymEnv(gym.Env):
         self.Km = float(p.get('Km', 0.28))
         self.V_bat_nom = float(p.get('V_bat', 7.4))
 
-        self.deadband = float(p.get('deadband', 80.0))
+        self.deadband_nom = float(p.get('deadband', 80.0))
+        self.deadband = self.deadband_nom
         self.deadband_ramp = max(1, int(p.get('deadband_ramp', 15)))
         phys_db = float(p.get('physical_deadband', self.deadband))
         self.static_db_left_nom = float(p.get('static_deadband_left', phys_db))
@@ -85,7 +86,8 @@ class SelfBalancingGymEnv(gym.Env):
         self.motor_tau_s = self.motor_tau_nom
         self.gear_backlash_deg = float(p.get('gear_backlash_deg', 0.0))
         self.half_backlash_m = 0.5 * self.r * math.radians(max(0.0, self.gear_backlash_deg))
-        self.action_lpf_alpha = float(p.get('action_lpf_alpha', 0.60))
+        self.action_lpf_alpha_nom = float(p.get('action_lpf_alpha', 0.60))
+        self.action_lpf_alpha = self.action_lpf_alpha_nom
         self.gyro_lpf_alpha = float(p.get('gyro_lpf_alpha', 1.0))
 
         self.Ts = float(p.get('Ts', 0.005))
@@ -138,6 +140,8 @@ class SelfBalancingGymEnv(gym.Env):
         self.deadband_phys_scale_range = dr.get('deadband_phys_scale_range', None)
         self.zero_offset_range_deg = dr.get('zero_offset_range_deg', None)
         self.gyro_bias_range_dps = dr.get('gyro_bias_range_dps', None)
+        self.firmware_deadband_range = dr.get('firmware_deadband_range', None)
+        self.action_lpf_alpha_range = dr.get('action_lpf_alpha_range', None)
 
         # Hàm thưởng
         rw = config.get('reward_weights', {})
@@ -348,6 +352,16 @@ class SelfBalancingGymEnv(gym.Env):
                 self.cur_latency_steps = int(self.rng.randint(lo_lat, hi_lat + 1))
             else:
                 self.cur_latency_steps = self.base_latency_steps
+            self.deadband = (
+                float(self.rng.uniform(self.firmware_deadband_range[0], self.firmware_deadband_range[1]))
+                if self.firmware_deadband_range is not None
+                else self.deadband_nom
+            )
+            self.action_lpf_alpha = (
+                float(self.rng.uniform(self.action_lpf_alpha_range[0], self.action_lpf_alpha_range[1]))
+                if self.action_lpf_alpha_range is not None
+                else self.action_lpf_alpha_nom
+            )
         else:
             self.M = float(options.get('mass_kg', self.M_nom))
             self.l = float(options.get('com_height_m', self.l_nom))
@@ -365,6 +379,8 @@ class SelfBalancingGymEnv(gym.Env):
             self.zero_offset_rad = math.radians(float(options.get('zero_offset_deg', 0.0)))
             self.gyro_bias_rad = 0.0
             self.cur_latency_steps = max(1, int(options.get('latency_steps', self.base_latency_steps)))
+            self.deadband = float(options.get('deadband', self.deadband_nom))
+            self.action_lpf_alpha = float(options.get('action_lpf_alpha', self.action_lpf_alpha_nom))
 
         self.M_tot = self.M + 1.5 * self.m
 
@@ -657,6 +673,8 @@ class SelfBalancingGymEnv(gym.Env):
             "slope_deg": math.degrees(self.slope_rad),
             "mass_kg": self.M,
             "v_bat": self.V_bat,
+            "deadband": self.deadband,
+            "action_lpf_alpha": self.action_lpf_alpha,
         }
 
         return self._get_obs(), float(reward), terminated, truncated, info

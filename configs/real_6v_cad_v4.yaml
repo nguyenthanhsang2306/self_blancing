@@ -1,0 +1,230 @@
+# ==============================================================================
+# CONFIGURATION v4.0: PPO 7D_INT BRIDGE (DEAD 85..105 / LPF 0.50..0.70 / RAMP 90)
+# Train từ đầu (Curriculum 3 giai đoạn, 1.4M bước) cầu nối 2 cấu hình thực nghiệm:
+#   - Thực nghiệm xe thật 02/12/2026 (185 s): DEAD 85, RAMP 90, LPF 0.70
+#   - Cấu hình PPO v3.5:                    DEAD 105, RAMP 90, LPF 0.50
+#   - Nominal v4 Bridge:                    DEAD 95, RAMP 90, LPF 0.60
+#     + Domain Randomization đồng thời: firmware_deadband ∈ [85, 105], action_lpf_alpha ∈ [0.50, 0.70]
+#   - Plant hiệu chỉnh log 100 Hz / 50 Hz: Km=0.35, J=0.00062, motor_tau_s=0.008,
+#     back_emf=18.0, gear_backlash=2.5°, Stribeck mượt 140/133 -> 95/90 PWM
+#   - Kiến trúc drop-in STM32 Project_self/Core/Inc/rl_sb3_stm32.h:
+#     7D_int [theta, dtheta, x, v, int_x, a_{t-1}, a_{t-2}] -> [32, 32] Bias-Free + Padé-7 Tanh
+# ==============================================================================
+
+system:
+  experiment_name: "sb3_balancing_robot_real_6v_cad_v4_ppo"
+  seed: 42
+  device: "auto"
+  output_dir: "outputs"
+
+robot_physics:
+  M: 0.350
+  m: 0.030
+  l: 0.0329
+  r: 0.022
+  J: 0.00062
+  b: 0.050
+  Km: 0.35
+  V_bat: 6.0
+  use_wheel_reaction_torque: true
+  smooth_stribeck: true
+  back_emf_v_per_mps: 18.0      # Khớp v_max ~ 0.32 m/s @ 6.0V (~31.4 PWM/(cm/s))
+  deadband: 95.0                # Điểm giữa giữa DEAD=85 (02/12) và DEAD=105 (v3.5)
+  deadband_ramp: 90             # Đồng bộ MOTOR_DEADBAND_RAMP = 90 trên STM32
+  static_deadband_left: 140.0   # Stribeck mượt GA12-N20 (log 50 Hz 01/12/2026)
+  static_deadband_right: 133.0
+  kinetic_deadband_left: 95.0
+  kinetic_deadband_right: 90.0
+  stiction_vel_mps: 0.008
+  left_motor_gain: 0.91
+  right_motor_gain: 1.09
+  motor_tau_s: 0.008            # Trễ điện cơ motor bậc 1 (~8 ms)
+  gear_backlash_deg: 2.5        # Độ rơ hộp số N20 ~2.5°
+  action_lpf_alpha: 0.60        # Điểm giữa giữa LPF=0.70 (02/12) và LPF=0.50 (v3.5)
+  gyro_lpf_alpha: 0.55          # GYRO_LPF_ALPHA = 0.55f trên ICM-20602
+  ppo_boost: 1.00
+  enc_cpr: 1400.0
+  pos_loop_divider: 4
+  vel_filter_n: 24.0            # Đồng bộ VEL_FILTER_N = 24
+  Ts: 0.005
+  max_pwm: 999.0
+  latency_steps: 2              # Trễ danh định 10 ms
+  emf_ff_pwm_per_mps: 0.0
+
+gym_env:
+  obs_mode: "7d_int"            # [theta, dtheta, x, v, pos_int, prev_action, prev_action2]
+  obs_scale: [0.35, 5.0, 0.20, 0.40, 0.20, 1.0, 1.0]
+  pos_int_limit_ms: 0.80        # Anti-windup giới hạn |∫x dt| <= 0.80 m*s
+  pos_int_freeze_deg: 3.5       # Đóng băng tích phân khi |theta| > 3.5°
+  action_mode: "continuous"
+  max_episode_steps: 2000       # 10.0 s @ 200 Hz
+  fall_angle_deg: 15.0
+  position_limit_m: 1.0
+  target_position: 0.0
+  recenter_init_prob: 0.35
+  init_theta_max_deg: 5.2
+  kick_prob: 0.45
+  kick_force_range: [0.25, 0.75]
+
+domain_randomization:
+  enabled: true
+  firmware_deadband_range: [85.0, 105.0]
+  action_lpf_alpha_range: [0.50, 0.70]
+  mass_range: [0.32, 0.39]
+  com_height_range: [0.030, 0.036]
+  inertia_scale_range: [0.80, 1.25]
+  slope_range_deg: [-0.45, 0.45]
+  zero_offset_range_deg: [-1.40, 1.40]
+  friction_range: [0.04, 0.07]
+  battery_voltage_range: [5.6, 6.4]
+  latency_steps_range: [2, 4]
+  motor_tau_range: [0.005, 0.015]
+  back_emf_scale_range: [0.85, 1.15]
+  deadband_phys_scale_range: [0.85, 1.15]
+  imu_noise_std_deg: 0.10
+  gyro_noise_std_dps: 1.00
+  gyro_bias_range_dps: [-0.25, 0.25]
+
+reward_weights:
+  reward_mode: "smooth"
+  r_alive: 1.0
+  r_hold_bonus: 0.32
+  sigma_theta_deg: 4.0
+  sigma_pos_m: 0.035
+  w_theta: 33.0
+  w_dtheta: 1.45
+  w_pos: 5.6
+  w_vel: 2.60
+  w_action: 0.020
+  w_action_diff: 3.00
+  w_action_jerk: 2.00
+  w_pwm_diff: 2.90
+  near_origin_vel_max: 0.015
+  near_origin_pos_m: 0.030
+  near_origin_theta_deg: 1.2
+  near_origin_vel_mps: 0.018
+  fall_penalty: 100.0
+
+rl_training:
+  algorithm: "PPO"
+  net_arch: [32, 32]
+  bias_free: true
+  odd_symmetric: false
+  fast_tanh: true
+  n_envs: 8
+  total_timesteps: 1400000
+  learning_rate: 0.0003
+  gamma: 0.992
+  gae_lambda: 0.95
+  clip_range: 0.18
+  n_epochs: 8
+  batch_size: 128
+  n_steps: 512
+  ent_coef: 0.0004
+  target_kl: 0.025
+  eval_freq: 25000
+
+curriculum:
+  - name: "stage1_balance"
+    timesteps: 250000
+    learning_rate: 0.0003
+    env_overrides:
+      gym_env:
+        init_theta_max_deg: 2.5
+        recenter_init_prob: 0.0
+        kick_prob: 0.0
+      domain_randomization:
+        firmware_deadband_range: [95.0, 95.0]
+        action_lpf_alpha_range: [0.60, 0.60]
+        slope_range_deg: [0.0, 0.0]
+        zero_offset_range_deg: [-0.30, 0.30]
+        latency_steps_range: [1, 2]
+        gyro_bias_range_dps: [0.0, 0.0]
+      reward_weights:
+        near_origin_vel_max: 0.0
+  - name: "stage2_delay_kick_zero"
+    timesteps: 450000
+    learning_rate: 0.00018
+    env_overrides:
+      gym_env:
+        init_theta_max_deg: 4.5
+        recenter_init_prob: 0.30
+        kick_prob: 0.35
+        kick_force_range: [0.20, 0.55]
+      domain_randomization:
+        firmware_deadband_range: [90.0, 100.0]
+        action_lpf_alpha_range: [0.55, 0.65]
+        slope_range_deg: [-0.30, 0.30]
+        zero_offset_range_deg: [-0.85, 0.85]
+        latency_steps_range: [1, 4]
+      reward_weights:
+        near_origin_vel_max: 0.008
+  - name: "stage3_full_dr_bridge"
+    timesteps: 700000
+    learning_rate: 0.00016
+    learning_rate_end: 0.000015
+    env_overrides: {}
+
+baseline_pid:
+  # Firmware Phase 2 (Project_self_BALANCING 30/11)
+  kp_angle: 115.0
+  ki_angle: 0.0
+  kd_angle: 6.0
+  kp_pos: 14.0
+  ki_pos: 0.5
+  kd_pos: 30.0
+  kp2_thresh_deg: 2.0
+  kp2_mult: 2.0
+  tref_limit_deg: 5.0
+  pos_int_limit_deg: 3.2
+  pos_int_freeze_deg: 3.5
+  tref_lpf_alpha: 0.50
+  use_com_state: false
+  com_height_m: 0.0329
+
+evaluation:
+  test_vbats: [5.8, 6.0, 6.2]
+  nominal_vbat: 6.0
+  test_kicks: [0.0, 0.40, -0.40, 0.70, -0.70]
+  zero_kicks: [0.50, -0.50]
+  long_kick: 0.40
+  hold_angle_deg: 1.0
+  hold_pos_m: 0.020
+  quick_zero_offsets_deg: [-1.0, 1.0]
+  extended_stress: true
+  stress_delays: [2, 4, 6]      # 10 ms, 20 ms, 30 ms
+  stress_zero_offsets_deg: [-1.5, -1.0, 1.0, 1.5]
+  stress_firmware_profiles:
+    - label: "FW 02/12 (DEAD 85, LPF 0.70, -3°)"
+      init_theta_deg: -3.0
+      kick_n: 0.0
+      deadband: 85.0
+      action_lpf_alpha: 0.70
+    - label: "FW 02/12 (DEAD 85, LPF 0.70, +0.5N)"
+      init_theta_deg: 0.0
+      kick_n: 0.50
+      deadband: 85.0
+      action_lpf_alpha: 0.70
+    - label: "FW v3.5 (DEAD 105, LPF 0.50, -3°)"
+      init_theta_deg: -3.0
+      kick_n: 0.0
+      deadband: 105.0
+      action_lpf_alpha: 0.50
+    - label: "FW v3.5 (DEAD 105, LPF 0.50, +0.5N)"
+      init_theta_deg: 0.0
+      kick_n: 0.50
+      deadband: 105.0
+      action_lpf_alpha: 0.50
+  max_kd_dps: 12.0
+  max_hf_pwm_rms: 100.0
+  gate_20ms_hf: true
+  max_hf_20ms_rms: 100.0
+
+export:
+  checkpoint_dir: "outputs/checkpoints"
+  figures_dir: "outputs/figures"
+  header_output_dir: "outputs/firmware_headers"
+  header_filename: "rl_sb3_stm32.h"
+  tensorboard_dir: "outputs/tensorboard"
+  export_onnx: true
+  onnx_output_dir: "outputs/onnx"

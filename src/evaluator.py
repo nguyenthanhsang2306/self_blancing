@@ -78,6 +78,7 @@ class PolicyEvaluator:
 
         self.stress_delays = [int(d) for d in eval_cfg.get('stress_delays', [])]
         self.stress_zero_offsets_deg = [float(z) for z in eval_cfg.get('stress_zero_offsets_deg', [])]
+        self.stress_firmware_profiles = list(eval_cfg.get('stress_firmware_profiles', []))
         self.quick_zero_offsets_deg = [float(z) for z in eval_cfg.get('quick_zero_offsets_deg', [])]
         self.extended_stress = bool(eval_cfg.get('extended_stress', False))
         self.max_kd_dps = eval_cfg.get('max_kd_dps', None)
@@ -127,6 +128,8 @@ class PolicyEvaluator:
         slope_deg=None,
         mass_kg=None,
         deadband_phys_scale=None,
+        deadband=None,
+        action_lpf_alpha=None,
         second_kick_n=0.0,
         second_kick_t=5.0,
     ):
@@ -152,6 +155,10 @@ class PolicyEvaluator:
             reset_opts['mass_kg'] = float(mass_kg)
         if deadband_phys_scale is not None:
             reset_opts['deadband_phys_scale'] = float(deadband_phys_scale)
+        if deadband is not None:
+            reset_opts['deadband'] = float(deadband)
+        if action_lpf_alpha is not None:
+            reset_opts['action_lpf_alpha'] = float(action_lpf_alpha)
 
         obs, _ = env.reset(seed=eval_seed, options=reset_opts)
 
@@ -477,6 +484,26 @@ class PolicyEvaluator:
             res['stress_label'] = f"Lệch ZERO {z_deg:+.1f}°"
             runs.append(res)
 
+        for prof in self.stress_firmware_profiles:
+            seed_idx += 1
+            res = self.evaluate_single_run(
+                policy,
+                float(prof.get('init_theta_deg', 0.0)),
+                float(prof.get('kick_n', 0.0)),
+                float(prof.get('vbat_v', self.nominal_vbat)),
+                duration=float(prof.get('duration', self.duration)),
+                eval_seed=seed_idx,
+                latency_steps=prof.get('latency_steps', None),
+                zero_offset_deg=prof.get('zero_offset_deg', None),
+                deadband=prof.get('deadband', None),
+                action_lpf_alpha=prof.get('action_lpf_alpha', None),
+            )
+            res['stress_label'] = str(prof.get(
+                'label',
+                f"FW DEAD={prof.get('deadband', '?')} LPF={prof.get('action_lpf_alpha', '?')}",
+            ))
+            runs.append(res)
+
         summary = self._summarize_subset(runs)
         summary['runs'] = runs
         return summary
@@ -753,7 +780,7 @@ class PolicyEvaluator:
                     f"{res['final_x']*100:.2f} cm | {hold_txt} | {res['hf_pwm_rms']:.1f} |"
                 )
 
-        if policy is not None and (self.stress_delays or self.stress_zero_offsets_deg):
+        if policy is not None and (self.stress_delays or self.stress_zero_offsets_deg or self.stress_firmware_profiles):
             stress = self.evaluate_robustness_stress(policy)
             lines.append("\n#### Kiểm Chứng Sức Bền Sim-to-Real (Trễ 10–30 ms & Lệch ZERO)")
             lines.append("| Kịch bản Stress | Sống sót | Max Theta | Final X | Giữ VT | HF PWM (8–30 Hz) |")
